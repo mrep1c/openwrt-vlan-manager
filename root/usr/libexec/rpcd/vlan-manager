@@ -1,0 +1,48 @@
+#!/bin/sh
+set +x
+set -f
+umask 077
+export LC_ALL=C
+case "$1" in
+list)
+    echo '{"status":{},"plan":{"stage":"","profile":"","vid":"","tagged":"","access":"","ip":"","peer":"","dhcp":"","ssid":"","band":""},"trial":{"stage":"","profile":"","vid":"","tagged":"","access":"","ip":"","peer":"","dhcp":"","ssid":"","band":"","key":"","approval":""},"confirm":{"token":""},"rollback":{"token":""}}'
+    exit 0 ;;
+call) ;;
+*) exit 1 ;;
+esac
+cmd=/usr/sbin/vlan-manager
+request=$(cat)
+field() { printf '%s' "$request" | jsonfilter -e "@.$1" 2>/dev/null; }
+dispatch() {
+    method=$1
+    case "$method" in
+    status) "$cmd" status ;;
+    plan|trial)
+        stage=$(field stage)
+        set -- "$stage"
+        for name in profile vid tagged access ip peer dhcp ssid band; do
+            value=$(field "$name")
+            if [ -n "$value" ]; then set -- "$@" "$name=$value"; fi
+        done
+        if [ "$method" = plan ]; then "$cmd" plan "$@"; return; fi
+        word=TRIAL
+        if [ "$stage" = convert ]; then word=CONVERT; fi
+        [ "$(field approval)" = "$word" ] || { echo "Preview and approve this stage first."; return 1; }
+        key=$(field key)
+        case "$key" in *[![:print:]]*) echo "Use printable ASCII."; return 1 ;; esac
+        printf '%s\n' "$key" | "$cmd" _stdin "$@" ;;
+    confirm|rollback)
+        token=$(field token)
+        [ -n "$token" ] || return 1
+        "$cmd" "$method" "$token" ;;
+    *) return 1 ;;
+    esac
+}
+reply=$(dispatch "$2" 2>&1)
+rc=$?
+unset request
+. /usr/share/libubox/jshn.sh
+json_init
+json_add_int ok "$((rc == 0))"
+json_add_string message "${reply:-No result. Check device status.}"
+json_dump

@@ -1,0 +1,7 @@
+{
+    "luci-app-vlan-manager": {
+        "description": "Manage local VLAN, Wi-Fi and AP conversion trials",
+        "read": { "ubus": { "vlan-manager": [ "status", "plan" ] } },
+        "write": { "ubus": { "vlan-manager": [ "trial", "confirm", "rollback" ] } }
+    }
+}

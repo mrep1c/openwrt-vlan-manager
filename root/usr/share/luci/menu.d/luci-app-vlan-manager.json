@@ -1,0 +1,8 @@
+{
+    "admin/network/vlan-manager": {
+        "title": "VLAN Manager",
+        "order": 75,
+        "action": { "type": "view", "path": "vlan-manager" },
+        "depends": { "acl": [ "luci-app-vlan-manager" ] }
+    }
+}

@@ -1,0 +1,987 @@
+#!/bin/sh
+# Every operation changes one independently testable stage.
+set +x
+set -efu
+umask 077
+export LC_ALL=C
+base=/var/run/vlan-manager
+self=/usr/sbin/vlan-manager
+fail() { echo "$*" >&2; exit 1; }
+get() { uci -q get "$1" || :; }
+has() { uci -q get "$1" >/dev/null; }
+now() { cut -d. -f1 /proc/uptime; }
+mgmt() { ip -4 addr show dev "$1" | awk '$1=="inet"{print $2;exit}'; }
+sections() { uci -q show "$1" | awk -F= -v t="$2" '$2==t {print substr($1,index($1,".")+1)}'; }
+unique() {
+    found=
+    for obj in $(sections "$1" "$2"); do
+        [ "$(get "$1.$obj.name")" = "$3" ] || continue
+        [ -z "$found" ] || return 1
+        found=$obj
+    done
+    [ -n "$found" ] && echo "$found"
+}
+eq() { [ "$(get "$1")" = "$2" ] || fail "Review $1 before continuing."; }
+unused() { if has "$1"; then fail "$1 already exists. No replacement made."; fi; }
+clean() {
+    pending=$(uci changes) || fail "Cannot check UCI."
+    [ -z "$pending" ] || fail "Resolve pending UCI edits first."
+}
+. /usr/share/vlan-manager/connections.sh
+in_list() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+safe_name() { case "$1" in ''|*[!a-zA-Z0-9_-]*|-*) return 1 ;; esac; }
+valid_ip() {
+    printf '%s\n' "$1" | awk -F. '
+        NF!=4 || NR!=1 {bad=1}
+        {for(i=1;i<=4;i++) if($i!~/^[0-9]+$/ || $i>255 || $i~/^0[0-9]/) bad=1}
+        END{exit (bad || $4<1 || $4>254 || !($1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168)))}'
+}
+private() { valid_ip "$1" || fail "Use a private IPv4 host address (.1 to .254)."; }
+# A broader route than /24 also conflicts. Ignore the default route.
+check_overlap() {
+    routes=$(ip -4 route show table all) || fail "Cannot inspect routes."
+    printf '%s\n' "$routes" | awk -v ip="$1" '
+      function num(v, a) {split(v,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+      {r=$1; if(r~/^(broadcast|local|blackhole|unreachable|prohibit|throw)$/) r=$2
+       if(r!~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) next
+       n=split(r,a,"/"); mask=n==1?32:a[2]+0; if(!mask) next
+       block=1
+       for(k=(mask<24?mask:24);k<32;k++) block*=2
+       if(int(num(ip)/block)==int(num(a[1])/block)) found=1}
+      END{exit found}' || fail "Subnet overlaps a route or local address."
+    for intf in $(sections network interface); do
+        for other in $(get "network.$intf.ipaddr"); do
+            [ "${other%.*}" != "${1%.*}" ] || fail "Subnet already configured."
+        done
+    done
+}
+put() { uci -q -t "$d" set "$1=$2"; }
+add() { uci -q -t "$d" add_list "$1=$2"; }
+drop() { if uci -q -t "$d" get "$1" >/dev/null; then uci -t "$d" delete "$1"; fi; }
+delta() { uci -q -t "$d" get "$1"; }
+ports() { get "network.$br.ports"; }
+bridge_layout() {
+    br=$(unique network device br-lan) || fail "Expected a single br-lan device."
+    eq "network.$br.type" bridge
+    wired=$(ports)
+    [ -n "$wired" ] || fail "No wired ports on br-lan."
+    for p in $wired; do
+        safe_name "$p" && [ -e "/sys/class/net/br-lan/brif/$p" ] ||
+            fail "Unsupported or missing wired bridge member."
+    done
+}
+inventory() {
+    dev=$(get network.lan.device)
+    echo "$(cat /tmp/sysinfo/model)   $dev   $(mgmt "$dev")"
+    if br=$(unique network device br-lan); then members=$(ports); else members=$dev; fi
+    for p in $members; do
+        safe_name "$p" || continue
+        link=down
+        if [ "$(cat "/sys/class/net/$p/carrier" 2>/dev/null)" = 1 ]; then link=up; fi
+        echo "Port $p $link"
+    done
+    bridge_members | while read -r parent member; do
+        if [ "$parent" != br-lan ]; then echo "Reserved $member on $parent"; fi
+    done
+    for item in $(sections network bridge-vlan); do
+        echo "VLAN $(get "network.$item.vlan") on $(get "network.$item.device")   $(get "network.$item.ports")"
+    done
+    for item in $(sections network interface); do
+        device=$(get "network.$item.device")
+        case "$device" in *.[0-9]*) echo "Network $item $device $(get "network.$item.ipaddr")" ;; esac
+    done
+    for radio in $(sections wireless wifi-device); do echo "Radio $radio $(get "wireless.$radio.band")"; done
+}
+parse() {
+    case "$*" in *[![:print:]]*) fail "Use printable ASCII options." ;; esac
+    stage=${1:-}
+    [ "$#" -gt 0 ] || fail "Choose a stage."
+    shift
+    profile= vid= tagged= access= ipaddr= peer= dhcp=no ssid= band=all
+    for arg in "$@"; do
+        v=${arg#*=}
+        case "$arg" in
+            profile=*) profile=$v ;; vid=*) vid=$v ;; tagged=*) tagged=$v ;; access=*) access=$v ;;
+            ip=*) ipaddr=$v ;; peer=*) peer=$v ;; dhcp=*) dhcp=$v ;; ssid=*) ssid=$v ;; band=*) band=$v ;;
+            *) fail "Unknown option." ;;
+        esac
+    done
+    case "$stage" in convert) net=lan; return ;; ap|router|ports|wifi|address) ;; *) fail "Invalid stage." ;; esac
+    case "$profile" in
+        iot) net=iot; vid=${vid:-20} ;;
+        guest) net=guest; vid=${vid:-30} ;;
+        cctv) net=cctv; vid=${vid:-40} ;;
+        mgmt) net=mgmt; vid=${vid:-99} ;;
+        custom) net="v$vid" ;;
+        home) [ "$stage" = wifi ] || fail "Home is reserved."; net=lan; vid=1; return ;;
+        *) fail "Select iot, guest, cctv, mgmt or custom." ;;
+    esac
+    case "$vid" in ''|0*|*[!0-9]*) fail "VLAN ID must be 2 to 4094." ;; esac
+    [ "${#vid}" -le 4 ] && [ "$vid" -ge 2 ] && [ "$vid" -le 4094 ] || fail "VLAN ID must be 2 to 4094."
+    case "$dhcp" in yes|no) ;; *) fail "Choose yes or no for DHCP." ;; esac
+}
+base_checks() {
+    clean
+    grep -q "^DISTRIB_RELEASE='25\.12\." /etc/openwrt_release || fail "Requires OpenWrt 25.12.x."
+    for tool in uci nft fw4 flock sha256sum ubus jsonfilter ip; do command -v "$tool" >/dev/null || fail "Missing $tool."; done
+    [ -z "$(sections network switch)$(sections network switch_vlan)" ] || fail "Legacy swconfig needs manual setup."
+    dev=$(get network.lan.device)
+    eq network.lan.proto static
+    addr=$(mgmt "$dev")
+    [ -n "$addr" ] || fail "No active LAN address."
+    nextaddr=$addr
+    lan_zone=$(unique firewall zone lan) || fail "Expected one LAN firewall zone."
+    eq "firewall.$lan_zone.input" ACCEPT
+    in_list lan "$(get "firewall.$lan_zone.network")" || fail "No LAN zone binding."
+    target=$dev
+    radios=
+    tags=
+    untag=
+    raw=no
+}
+ap_mode() {
+    for intf in $(sections network interface); do
+        case "$intf" in
+            wan|wan6) eq "network.$intf.auto" 0 ;;
+            *) case "$(get "network.$intf.proto")" in ppp*|qmi|mbim) fail "Select router mode on a gateway." ;; esac ;;
+        esac
+    done
+    if pidof dnsmasq >/dev/null || /etc/init.d/dnsmasq enabled 2>/dev/null; then
+        eq dhcp.lan.ignore 1
+    fi
+}
+convert() {
+    eq network.lan.device br-lan
+    bridge_layout
+    [ -z "$(sections network bridge-vlan)" ] || fail "Conversion requires a flat factory LAN."
+    [ "$(cat /sys/class/net/br-lan/bridge/vlan_filtering)" = 0 ] || fail "VLAN filtering already present."
+    private "$ipaddr"; private "$peer"
+    [ "${ipaddr%.*}" = "${peer%.*}" ] && [ "$ipaddr" != "$peer" ] || fail "Choose distinct AP and gateway addresses in one /24."
+    if [ "${addr%.*}" != "${ipaddr%.*}" ]; then check_overlap "$ipaddr"; fi
+    for intf in $(sections network interface); do
+        case "$intf" in
+            lan|loopback) ;;
+            wan|wan6)
+                case "$(get "network.$intf.proto")" in dhcp|dhcpv6) ;; *) fail "Custom WAN. Conversion only supports factory DHCP WANs." ;; esac
+                put "network.$intf.auto" 0 ;;
+            *) fail "Additional interfaces found. Use AP or router mode." ;;
+        esac
+    done
+    eq dhcp.lan.interface lan
+    for pool in $(sections dhcp dhcp); do
+        case "$(get "dhcp.$pool.interface")" in lan) [ "$pool" = lan ] || fail "Duplicate LAN DHCP pool." ;; *) eq "dhcp.$pool.ignore" 1 ;; esac
+    done
+    for section in $(sections firewall redirect); do fail "Port forwards present. Review before AP conversion."; done
+    put network.lan.ipaddr "$ipaddr"
+    put network.lan.netmask 255.255.255.0
+    put network.lan.gateway "$peer"
+    drop network.lan.ip6assign
+    drop network.lan.dns
+    add network.lan.dns "$peer"
+    put dhcp.lan.ignore 1
+    for option in dhcpv4 dhcpv6 ra ndp; do put "dhcp.lan.$option" disabled; done
+    put "firewall.$lan_zone.masq" 0
+    nextaddr="$ipaddr/24"
+    echo "Convert isolated factory router to wired AP. LAN $addr becomes $nextaddr. Gateway and DNS $peer."
+    echo "Stop and disable dnsmasq and odhcpd on this AP. Keep firewall enabled. Disable WAN autostart. WAN port stays separate."
+    echo "Leave upstream unplugged until saved. Use a wired PC with a static IP and reconnect at $ipaddr. Check that IP is reserved."
+}
+
+port_lists() {
+    case "$tagged$access" in *[!a-zA-Z0-9_,-]*) fail "Invalid port list." ;; esac
+    tags=$(echo "$tagged" | tr ',' ' ')
+    untag=$(echo "$access" | tr ',' ' ')
+    seen=
+    for p in $tags $untag; do
+        safe_name "$p" && in_list "$p" "$wired" || fail "Port must be a physical Home bridge member."
+        if in_list "$p" "$seen"; then fail "Choose one role per port."; fi
+        seen="$seen $p"
+    done
+    [ -n "$seen" ] || fail "Choose a tagged trunk or an access port."
+    if [ "$stage" = ap ]; then
+        set -- $tags
+        [ "$#" -gt 0 ] || fail "AP needs a tagged uplink."
+        live=no
+        for p in $tags; do
+            if [ "$(cat "/sys/class/net/$p/carrier" 2>/dev/null)" = 1 ]; then live=yes; fi
+        done
+        [ "$live" = yes ] || fail "No tagged uplink has carrier."
+    fi
+}
+bridge_stage() {
+    bridge_layout
+    for file in /proc/sys/net/bridge/bridge-nf-call-iptables /proc/sys/net/bridge/bridge-nf-call-ip6tables; do
+        if [ -f "$file" ] && [ "$(cat "$file")" = 1 ]; then
+            fail "Check bridge netfilter before VLAN setup."
+        fi
+    done
+    command -v bridge >/dev/null || fail "Install ip-bridge."
+    port_lists
+    for section in $(sections network interface); do
+        [ "$section" != lan ] || continue
+        ref=$(get "network.$section.device")
+        if [ "$dev" = br-lan ]; then
+            case "$ref" in br-lan|br-lan.*) fail "Another network depends on the unfiltered bridge. Review manually." ;; esac
+        fi
+        for p in $tags $untag; do
+            case "$ref" in "$p"|"$p".*) fail "Port already used directly by another network." ;; esac
+        done
+    done
+    case "$dev" in
+        br-lan)
+            [ -z "$(sections network bridge-vlan)" ] || fail "Existing VLAN layout needs review."
+            [ "$(cat /sys/class/net/br-lan/bridge/vlan_filtering)" = 0 ] || fail "Unknown bridge layout."
+            unused network.home_ports
+            put "network.$br.vlan_filtering" 1
+            put network.home_ports bridge-vlan
+            put network.home_ports.device br-lan
+            put network.home_ports.vlan 1
+            put network.lan.device br-lan.1
+            home=
+            for p in $wired; do home="$home $p:u*"; done
+            ;;
+        br-lan.1)
+            eq network.home_ports.device br-lan
+            eq network.home_ports.vlan 1
+            [ "$(cat /sys/class/net/br-lan/bridge/vlan_filtering)" = 1 ] || fail "Bridge filtering inactive."
+            home=$(get network.home_ports.ports)
+            for row in $(sections network bridge-vlan); do
+                [ "$(get "network.$row.device")" = br-lan ] || continue
+                if [ "$(get "network.$row.vlan")" = "$vid" ]; then
+                    [ "$stage" = ports ] && [ "$row" = "${net}_ports" ] ||
+                        fail "VLAN already on bridge. Use the ports stage to extend membership."
+                fi
+                [ "$row" != home_ports ] || continue
+                for member in $(get "network.$row.ports"); do
+                    if in_list "${member%:*}" "$untag"; then fail "Access port already carries another VLAN."; fi
+                done
+            done
+            ;;
+        *) fail "Expected br-lan or br-lan.1." ;;
+    esac
+    for p in $tags $untag; do
+        in_list "$p:u*" "$home" || fail "Selected port is outside native Home VLAN."
+    done
+    if [ "$dev" = br-lan ] || [ -n "$untag" ]; then
+        drop network.home_ports.ports
+        kept=0
+        for member in $home; do
+            if ! in_list "${member%:*}" "$untag"; then
+                add network.home_ports.ports "$member"
+                kept=$((kept+1))
+            fi
+        done
+        [ "$kept" -gt 0 ] || fail "Keep at least one wired Home port."
+    fi
+    key="network.${net}_ports"
+    if [ "$stage" = ports ]; then
+        eq "$key" bridge-vlan
+        eq "$key.device" br-lan
+        eq "$key.vlan" "$vid"
+        for p in $tags; do
+            if in_list "$p:t" "$(get "$key.ports")"; then fail "$p already tagged. Only select new ports."; fi
+        done
+        echo "Keep existing VLAN $vid members $(get "$key.ports")."
+    else
+        unused "$key"
+        put "$key" bridge-vlan
+        put "$key.device" br-lan
+        put "$key.vlan" "$vid"
+    fi
+    for p in $tags; do add "$key.ports" "$p:t"; done
+    for p in $untag; do add "$key.ports" "$p:u*"; done
+    target=br-lan.$vid
+    echo "Tagged $vid on ${tags:-none}. Home VLAN 1 stays untagged there."
+    if [ -n "$untag" ]; then
+        echo "Remove $untag from Home. Set untagged VLAN $vid and PVID $vid on these ports."
+        echo "Confirm cabling first. Never choose a port carrying this session, an existing service or upstream as an access port."
+    fi
+}
+add_zone() {
+    unused "firewall.$net"
+    for z in $(sections firewall zone); do
+        if [ "$(get "firewall.$z.name")" = "$net" ] || in_list "$net" "$(get "firewall.$z.network")"; then
+            fail "Firewall zone name or membership already in use."
+        fi
+    done
+    z="firewall.$net"
+    put "$z" zone
+    put "$z.name" "$net"
+    add "$z.network" "$net"
+    put "$z.input" DROP
+    put "$z.forward" DROP
+    if [ "$stage" = ap ]; then put "$z.output" DROP; else put "$z.output" ACCEPT; fi
+}
+rule() {
+    r="firewall.vm_${net}_$1"
+    unused "$r"
+    put "$r" rule
+    put "$r.name" "VM-${net}-$1"
+    put "$r.src" "$2"
+    put "$r.proto" "$3"
+    put "$r.family" ipv4
+    put "$r.target" "$4"
+}
+router_policy() {
+    private "$ipaddr"
+    [ "${ipaddr##*.}" = 1 ] || fail "Use a private /24 gateway ending in .1."
+    check_overlap "$ipaddr"
+    subnet="${ipaddr%.*}.0/24"
+    put "network.$net.proto" static
+    put "network.$net.ipaddr" "$ipaddr"
+    put "network.$net.netmask" 255.255.255.0
+    put "network.$net.auto" 1
+    unused "dhcp.$net"
+    for pool in $(sections dhcp dhcp); do
+        [ "$(get "dhcp.$pool.interface")" != "$net" ] || fail "Existing DHCP pool."
+    done
+    echo "Gateway $ipaddr/24. IPv4. Default input and forwarding DROP."
+    if [ "$dhcp" = yes ]; then
+        pidof dnsmasq >/dev/null || fail "DHCP needs running dnsmasq. Select static addressing instead."
+        put "dhcp.$net" dhcp
+        put "dhcp.$net.interface" "$net"
+        put "dhcp.$net.start" 100
+        put "dhcp.$net.limit" 100
+        lease=24h
+        if [ "$profile" = guest ]; then lease=4h; fi
+        put "dhcp.$net.leasetime" "$lease"
+        put "dhcp.$net.dhcpv4" server
+        for opt in dhcpv6 ra ndp; do put "dhcp.$net.$opt" disabled; done
+        rule dhcp "$net" udp ACCEPT
+        put "$r.src_port" 68
+        put "$r.dest_port" 67
+        echo "DHCP .100 through .199 for $lease. Check static addresses for conflicts."
+    else
+        echo "Static clients only. No DHCP pool."
+    fi
+    case "$profile" in
+        iot|guest)
+            wan=$(unique firewall zone wan) || fail "WAN zone missing."
+            eq "firewall.$wan.masq" 1
+            [ -z "$peer" ] || fail "Guest and IoT exclude Home exceptions."
+            if [ "$dhcp" = yes ]; then add "dhcp.$net.dhcp_option" "6,$ipaddr"; fi
+            rule dns "$net" "tcp udp" ACCEPT
+            put "$r.dest_port" 53
+            put "$r.dest_ip" "$ipaddr"
+            rule private "$net" all REJECT
+            put "$r.dest" '*'
+            for range in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16; do
+                add "$r.dest_ip" "$range"
+            done
+            rule internet "$net" all ACCEPT
+            put "$r.dest" wan
+            put "$r.src_ip" "$subnet"
+            echo "DNS to $ipaddr on port 53. Reject private destinations before allowing IPv4 internet via WAN."
+            ;;
+        *)
+            if [ "$dhcp" = yes ]; then
+                add "dhcp.$net.dhcp_option" '6'
+            fi
+            echo "No internet or DNS access enabled. Keep current Home management."
+            if [ -n "$peer" ]; then
+                private "$peer"
+                if [ "$profile" = mgmt ] && [ "${peer%.*}" = "${ipaddr%.*}" ]; then
+                    [ "$peer" != "$ipaddr" ] || fail "Choose an admin client address."
+                    if [ "$dhcp" = yes ] && [ "${peer##*.}" -ge 100 ] && [ "${peer##*.}" -le 199 ]; then
+                        fail "Reserve a static administrator IP outside the DHCP pool."
+                    fi
+                    rule admin mgmt tcp ACCEPT
+                    put "$r.src_ip" "$peer"
+                    put "$r.dest_ip" "$ipaddr"
+                    put "$r.dest_port" '22 443'
+                    echo "Allow $peer on Management to reach this router at $ipaddr on TCP 22 and 443. Verify listener bindings."
+                    return 0
+                fi
+                [ "${addr#*/}" = 24 ] && [ "${peer%.*}" = "${addr%.*}" ] && [ "$peer" != "${addr%/*}" ] ||
+                    fail "Exception must name a single host in the /24 Home subnet."
+                proto=all
+                if [ "$profile" = mgmt ]; then proto=tcp; fi
+                rule trusted lan "$proto" ACCEPT
+                put "$r.dest" "$net"
+                put "$r.src_ip" "$peer"
+                put "$r.dest_ip" "$subnet"
+                if [ "$profile" = mgmt ]; then
+                    put "$r.dest_port" '22 443'
+                    echo "Permit $peer from LAN to management devices on TCP 22 and 443."
+                else
+                    echo "Permit $peer from LAN to initiate IPv4 connections to $subnet on all protocols."
+                fi
+            fi
+            ;;
+    esac
+}
+vlan() {
+    unused "network.$net"
+    for s in $(sections network interface); do
+        case "$(get "network.$s.device")" in "$dev.$vid"|"br-lan.$vid") fail "VLAN already has an interface." ;; esac
+    done
+    echo "$stage   $net   VLAN $vid"
+    if [ "$stage" = ap ]; then ap_mode; fi
+    case "$dev" in
+        br-lan|br-lan.1) bridge_stage ;;
+        *)
+            [ "$stage" = router ] && safe_name "$dev" && [ -e "/sys/class/net/$dev" ] &&
+                [ ! -d "/sys/class/net/$dev/bridge" ] || fail "Unsupported LAN layout."
+            [ "$tagged" = "$dev" ] && [ -z "$access" ] || fail "A single LAN device accepts only its own tagged trunk."
+            raw=yes
+            target="$dev.$vid"
+            [ "${#target}" -le 15 ] && [ ! -e "/sys/class/net/$target" ] || fail "VLAN device already exists or name too long."
+            echo "Tag $vid on $dev. Keep existing untagged LAN and WANs."
+            ;;
+    esac
+    put "network.$net" interface
+    put "network.$net.device" "$target"
+    add_zone
+    if [ "$stage" = router ]; then
+        /etc/init.d/firewall enabled && nft list table inet fw4 >/dev/null || fail "Enable and verify router firewall first."
+        router_policy
+    else
+        put "network.$net.proto" none
+        if [ "$(get "firewall.$lan_zone.masq")" = 1 ] && ! nft list table inet fw4 >/dev/null 2>&1; then
+            [ "$(get "firewall.$lan_zone.network")" = lan ] || fail "Review disabled firewall and shared LAN NAT before proceeding."
+            put "firewall.$lan_zone.masq" 0
+            echo "Disable dormant LAN masquerading before activating the firewall."
+        fi
+        echo "Bridge only. Enable AP firewall. Block local input, output and routing for $net."
+    fi
+}
+address() {
+    [ "$profile" = mgmt ] || fail "Only management can have a secondary AP address."
+    ap_mode
+    eq network.mgmt.device "br-lan.$vid"
+    eq network.mgmt.proto none
+    eq firewall.mgmt.input DROP
+    private "$ipaddr"; private "$peer"
+    [ "${ipaddr%.*}" = "${peer%.*}" ] && [ "$ipaddr" != "$peer" ] &&
+        [ "${ipaddr##*.}" != 1 ] || fail "Choose a separate management IP and admin station in the same /24."
+    check_overlap "$ipaddr"
+    target=br-lan.$vid
+    put network.mgmt.proto static
+    put network.mgmt.ipaddr "$ipaddr"
+    put network.mgmt.netmask 255.255.255.0
+    put firewall.mgmt.output ACCEPT
+    rule admin mgmt tcp ACCEPT
+    put "$r.src_ip" "$peer"
+    put "$r.dest_ip" "$ipaddr"
+    put "$r.dest_port" '22 443'
+    echo "Add AP management $ipaddr/24 on VLAN $vid. Allow TCP 22 and 443 from $peer. Keep Home address and default route."
+    echo "Check SSH and HTTPS listener bindings separately."
+}
+
+wifi_stage() {
+    command -v iw >/dev/null || fail "Install iw for wireless setup."
+    command -v bridge >/dev/null || fail "Install ip-bridge for Wi-Fi checks."
+    case "$dev" in br-lan|br-lan.1) ;; *) fail "Wi-Fi needs a LAN bridge." ;; esac
+    if [ "$net" != lan ]; then
+        eq network.lan.device br-lan.1
+        eq "network.$net.device" "br-lan.$vid"
+        target=br-lan.$vid
+        fw_bound || fail "Verify the VLAN firewall before adding Wi-Fi."
+    fi
+    case "$profile" in mgmt) fail "Use a dedicated wired port for management." ;; esac
+    case "$band" in all|2g|5g) ;; *) fail "Choose 2g, 5g or all." ;; esac
+    case "$ssid" in ''|*[![:print:]]*) fail "Use a printable ASCII SSID." ;; esac
+    [ "${#ssid}" -le 32 ] || fail "SSID exceeds 32 bytes."
+    for radio in $(sections wireless wifi-device); do
+        safe_name "$radio" || fail "Unsupported radio name."
+        b=$(get "wireless.$radio.band")
+        case "$b" in 2g|5g) ;; *) continue ;; esac
+        [ "$band" = all ] || [ "$band" = "$b" ] || continue
+        inactive=$(get "wireless.$radio.disabled")
+        if [ "$inactive" = 1 ]; then
+            [ "$net" = lan ] || fail "Set up Home Wi-Fi on this band first."
+            put "wireless.$radio.disabled" 0
+        fi
+        for obj in $(sections wireless wifi-iface); do
+            w=wireless.$obj
+            [ "$(get "$w.device")" = "$radio" ] && [ "$(get "$w.disabled")" != 1 ] || continue
+            if [ "$net" = lan ] && [ "$obj" = "default_$radio" ] &&
+                [ "$(get "$w.network")" = lan ] && [ "$(get "$w.encryption")" = none ]; then
+                put "$w.disabled" 1
+                echo "Disable open factory SSID on $radio."
+                continue
+            fi
+            [ "$inactive" != 1 ] || fail "Disabled radio has additional profiles. Review first."
+            [ "$(get "$w.ssid")" != "$ssid" ] || fail "SSID already in use on $radio."
+            [ "$(get "$w.network")" != "$net" ] || fail "Existing Wi-Fi on $net preserved. Select another band."
+        done
+        section="wireless.${net}_$radio"
+        unused "$section"
+        put "$section" wifi-iface
+        put "$section.device" "$radio"
+        put "$section.mode" ap
+        put "$section.network" "$net"
+        put "$section.ssid" "$ssid"
+        put "$section.encryption" psk2+ccmp
+        if [ "$net" != lan ]; then
+            put "$section.isolate" 1
+            put "$section.bridge_isolate" 1
+        fi
+        radios="${radios:+$radios }$radio"
+    done
+    [ -n "$radios" ] || fail "No supported radio on these bands."
+    echo "Add $ssid on $radios, network $net, WPA2-CCMP. Existing protected SSIDs stay unchanged."
+    if [ "$net" != lan ]; then echo "Enable wireless and bridge client isolation."; fi
+}
+password() {
+    if [ "$input" = tty ]; then
+        printf 'Wi-Fi password (blank to stop): ' >/dev/tty
+        IFS= read -rs key </dev/tty
+        [ -n "$key" ] || fail "Cancelled."
+        printf '\nRepeat password: ' >/dev/tty
+        IFS= read -rs again </dev/tty
+        printf '\n' >/dev/tty
+        [ "$key" = "$again" ] || fail "Passwords differ."
+    else
+        IFS= read -r key
+    fi
+    case "$key" in *[![:print:]]*) fail "Use printable ASCII." ;; esac
+    [ "${#key}" -ge 8 ] && [ "${#key}" -le 63 ] || fail "Password must be 8 to 63 characters."
+    esc=$(printf '%s' "$key" | sed "s/'/'\\\\''/g")
+    for radio in $radios; do
+        s="wireless.${net}_$radio"
+        uci -q -t "$d" batch 2>/dev/null <<EOF
+set $s.key='$esc'
+EOF
+        [ "$(delta "$s.key")" = "$key" ] || fail "Password could not be stored exactly."
+    done
+    unset key again esc
+}
+build_stage() {
+    parse "$@"
+    base_checks
+    echo "Home $addr on $dev"
+    case "$stage" in
+        convert) convert ;;
+        ap|router) vlan ;;
+        ports)
+            eq network.lan.device br-lan.1
+            eq "network.$net.device" "br-lan.$vid"
+            target="br-lan.$vid"
+            fw_bound || fail "Existing VLAN firewall needs review."
+            bridge_stage ;;
+        address) address ;;
+        wifi) wifi_stage ;;
+    esac
+    echo "Existing interfaces, bridge membership and VPN peers will be checked during the trial."
+    pkgs=
+    for pkg in firewall dhcp network wireless; do
+        if [ -s "$d/$pkg" ]; then pkgs="${pkgs:+$pkgs }$pkg"; fi
+    done
+    [ -n "$pkgs" ] || fail "No changes."
+    echo "Only $pkgs will be staged. A reload may interrupt access."
+    echo "Save this stage after tests or stop to undo it. Timeout 15 minutes."
+}
+fw_bound() {
+    case "$(get "firewall.$net.input")" in DROP|REJECT) ;; *) return 1 ;; esac
+    case "$(get "firewall.$net.forward")" in DROP|REJECT) ;; *) return 1 ;; esac
+    nft list chain inet fw4 input | grep -F "\"$target\"" | grep -Fq "jump input_$net" &&
+        nft list chain inet fw4 forward | grep -F "\"$target\"" | grep -Fq "jump forward_$net"
+}
+check_wifi() {
+    iw dev | VM_SSID="$ssid" awk '
+        $1=="Interface"{dev=$2}
+        $1=="ssid" {sub(/^[ \t]*ssid /,""); if($0==ENVIRON["VM_SSID"]) print dev}' >"$d/bss" || return 1
+    set -- $radios
+    [ "$(wc -l <"$d/bss")" -ge "$#" ] || return 1
+    while read -r iface; do
+        bridge vlan show dev "$iface" | awk -v id="$vid" '
+          $2==id && /PVID Egress Untagged/ {ok=1} END {exit !ok}' || return 1
+    done <"$d/bss"
+}
+check_runtime() {
+    [ "$(mgmt "$(get network.lan.device)")" = "$nextaddr" ] || return 1
+
+    if [ "$stage" = convert ]; then
+        if pidof dnsmasq >/dev/null || pidof odhcpd >/dev/null; then return 1; fi
+        nft list chain inet fw4 input_lan | grep -q accept_from_lan || return 1
+        return 0
+    fi
+    if [ "$net" != lan ]; then fw_bound || return 1; fi
+    if [ "$stage" = wifi ]; then check_wifi; return; fi
+    if [ "$stage" = router ] || [ "$stage" = address ]; then
+        [ "$(mgmt "$target")" = "$ipaddr/24" ] || return 1
+    fi
+    if [ "$stage" = router ]; then
+        if [ "$profile" = guest ] || [ "$profile" = iot ]; then
+            nft list chain inet fw4 "forward_$net" | awk -v name="VM-$net-" '
+             index($0,name "private"){block=NR}
+             index($0,name "internet"){allow=NR}
+             END{exit !(block && allow>block)}' || return 1
+        fi
+        if [ "$dhcp" = yes ]; then
+            pidof dnsmasq >/dev/null || return 1
+            (set +f; grep -Fq "${ipaddr%.*}.100,${ipaddr%.*}.199," /var/etc/dnsmasq.conf.*) || return 1
+        fi
+    fi
+    if [ "$raw" = no ]; then
+        [ "$(cat /sys/class/net/br-lan/bridge/vlan_filtering)" = 1 ] || return 1
+        for p in $tags; do
+            bridge vlan show dev "$p" | awk -v id="$vid" '
+                $2==1 && /PVID Egress Untagged/ {home=1}
+                NF==1 && $1==id {tag=1}
+                END{exit !(home && tag)}' || return 1
+        done
+        for p in $untag; do
+            bridge vlan show dev "$p" | awk -v id="$vid" '
+                $2==id && /PVID Egress Untagged/ {ok=1}
+                $1==1 || $2==1 {bad=1}
+                END{exit !(ok && !bad)}' || return 1
+        done
+    fi
+    return 0
+}
+
+# Only this package's own trials can be confirmed or undone.
+lock() { exec 9>"$base/lock"; flock -x 9; }
+current() { cat "$base/current" 2>/dev/null || :; }
+state() { cat "$d/state" 2>/dev/null || echo unknown; }
+mark() { echo "$1" >"$d/next"; mv "$d/next" "$d/state"; }
+left() { echo $(($(cat "$d/start")+900-$(now))); }
+active() {
+    case "$(state)" in starting|applying|testing|saving|attention|restoring) return 0 ;; *) return 1 ;; esac
+}
+load_trial() {
+    id_in=${1:-}
+    case "$id_in" in ''|*[!A-Za-z0-9]*) fail "Missing or invalid trial ID." ;; esac
+    [ "$id_in" = "$(current)" ] || fail "Stale trial ID."
+    token=$id_in
+    d="$base/t.$token"
+    back=$(cat "$d/backup")
+    pkgs=$(cat "$d/packages")
+    addr=$(cat "$d/addr")
+    {
+        read -r stage; read -r profile; read -r net; read -r vid
+        read -r target; read -r nextaddr; read -r ipaddr; read -r dhcp
+        read -r tags; read -r untag; read -r raw; read -r radios
+        IFS= read -r ssid
+    } <"$d/meta"
+}
+same() {
+    [ -s "$1" ] && [ -s "$2" ] &&
+        [ "$(sha256sum <"$1")" = "$(sha256sum <"$2")" ]
+}
+unchanged() {
+    for pkg in $pkgs; do
+        same "$back/$pkg" "/etc/config/$pkg" || return 1
+        same "$d/$pkg" "/tmp/.uci/$pkg" || return 1
+    done
+}
+launch() {
+    ubus call service add "{\"name\":\"vlan-manager-$1-$token\",\"instances\":{\"job\":{\"command\":[\"$self\",\"_$1\",\"$token\"]}}}" >/dev/null
+}
+guard_ok() {
+    [ -s "$d/armed" ] && kill -0 "$(cat "$d/armed")" 2>/dev/null &&
+        ubus call service list "{\"name\":\"vlan-manager-guard-$token\"}" |
+        grep -Eq '"running":[[:space:]]*true'
+}
+cancel_guard() {
+    ubus call service delete "{\"name\":\"vlan-manager-guard-$token\"}" >/dev/null 2>&1 || :
+}
+wipe() {
+    rm -f "$d/wireless" "$d/wireless.next" "$d/saved.wireless" "$d/online" "$d/links" "$d/members" "$d/routes" "$d/vpn" "$d/protected"
+}
+restore() {
+    mark restoring
+    bad=0
+    for pkg in $pkgs; do
+        file=/tmp/.uci/$pkg
+        if [ -s "$file" ]; then
+            if same "$file" "$d/$pkg"; then
+                uci revert "$pkg" || bad=1
+            else
+                bad=1
+            fi
+        fi
+        if ! same "$back/$pkg" "/etc/config/$pkg"; then
+            if same "$d/saved.$pkg" "/etc/config/$pkg" && [ ! -s "$file" ]; then
+                cp "$back/$pkg" "/etc/config/.vlan-manager-$token" &&
+                    mv "/etc/config/.vlan-manager-$token" "/etc/config/$pkg" || bad=1
+            else
+                bad=1
+            fi
+        fi
+    done
+    if [ "$bad" = 0 ]; then
+        if [ -e "$d/reload" ]; then
+            if [ "$stage" = wifi ]; then wifi reload || bad=1; else ubus call network reload || bad=1; fi
+            sleep 8
+            wait_connections || bad=1
+        fi
+        if [ "$stage" = convert ]; then
+            for svc in dnsmasq odhcpd; do
+                script="/etc/init.d/$svc"
+                [ -x "$script" ] || continue
+                if [ -f "$d/$svc.enabled" ]; then "$script" enable || bad=1; fi
+                if [ -f "$d/$svc.active" ]; then "$script" restart || bad=1; fi
+            done
+        elif [ "$stage" = router ] && [ "$dhcp" = yes ] && [ -e "$d/reload" ]; then
+            /etc/init.d/dnsmasq reload || bad=1
+        fi
+        if [ -s "$d/firewall" ]; then
+            if [ -e "$d/was_active" ]; then
+                fw4 reload || bad=1
+            elif nft list table inet fw4 >/dev/null 2>&1; then
+                fw4 stop || bad=1
+            fi
+            if [ ! -e "$d/was_enabled" ] && [ -e "$d/enabling" ]; then
+                /etc/init.d/firewall disable || bad=1
+            fi
+        fi
+        [ "$(mgmt "$(get network.lan.device)")" = "$addr" ] || bad=1
+    fi
+    if [ "$bad" = 0 ]; then
+        wipe
+        mark reverted
+        echo "Stage reverted. Recheck Home access and any dependent services."
+    else
+        mark attention
+        echo "Rollback incomplete or another edit detected. Inspect $back and UCI on this device." >&2
+        return 1
+    fi
+}
+prepare() {
+    if [ -n "$(current)" ]; then
+        load_trial "$(current)"
+        if active; then fail "Finish the current stage first. Run vlan-manager status."; fi
+    fi
+    d=$(mktemp -d "$base/t.XXXXXX")
+    token=${d##*.}
+    trap 'wipe; rm -f "$d/network" "$d/firewall" "$d/dhcp" "$d/wireless"; rmdir "$d" 2>/dev/null || :' EXIT
+    build_stage "$@"
+}
+start_trial() {
+    lock
+    prepare "$@"
+    if [ "$input" = tty ]; then
+        word=TRIAL
+        if [ "$stage" = convert ]; then word=CONVERT; fi
+        printf 'Type %s to continue, anything else to stop: ' "$word" >/dev/tty
+        IFS= read -r answer </dev/tty
+        [ "$answer" = "$word" ] || fail "Stopped without changes."
+    fi
+    if [ "$stage" = wifi ]; then password; fi
+    clean
+    snapshot_connections || fail "Cannot establish a clean connection baseline. Check interfaces and VPN tools."
+    back=$(mktemp -d /root/vlan-manager-backup.XXXXXX)
+    for pkg in $pkgs; do
+        [ -s "$d/$pkg" ] && [ ! -s "/tmp/.uci/$pkg" ] || fail "Draft or pending changes invalid."
+        cp -p "/etc/config/$pkg" "$back/$pkg"
+        same "$back/$pkg" "/etc/config/$pkg" || fail "Backup check failed."
+    done
+    if /etc/init.d/firewall enabled; then touch "$d/was_enabled"; fi
+    if nft list table inet fw4 >/dev/null 2>&1; then touch "$d/was_active"; fi
+    if [ "$stage" = convert ]; then
+        for svc in dnsmasq odhcpd; do
+            if [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" enabled; then touch "$d/$svc.enabled"; fi
+            if pidof "$svc" >/dev/null; then touch "$d/$svc.active"; fi
+        done
+    fi
+    printf '%s\n' "$stage" "$profile" "$net" "$vid" "$target" "$nextaddr" "$ipaddr" "$dhcp" \
+        "$tags" "$untag" "$raw" "$radios" "$ssid" >"$d/meta"
+    echo "$addr" >"$d/addr"
+    echo "$pkgs" >"$d/packages"
+    echo "$back" >"$d/backup"
+    now >"$d/start"
+    mark starting
+    echo "$token" >"$base/next"
+    mv "$base/next" "$base/current"
+    trap 'mark aborted; wipe; cancel_guard' EXIT
+    launch guard
+    sleep 2
+    guard_ok || fail "Timer did not start."
+    launch apply
+    trap - EXIT
+    echo "Trial $token started. Check vlan-manager status. To undo, run vlan-manager stop $token"
+    echo "Backup $back"
+}
+continuing() {
+    [ ! -e "$d/stop" ] && [ "$(left)" -gt 60 ] && guard_ok || fail "Stopped or timer unavailable."
+}
+apply_trial() {
+    lock
+    [ "$(state)" = starting ] || fail "Trial no longer starting."
+    trap 'trap - EXIT; restore' EXIT
+    mark applying
+    continuing
+    clean
+    mkdir -p /tmp/.uci
+    for pkg in $pkgs; do
+        same "$back/$pkg" "/etc/config/$pkg"
+        [ ! -s "/tmp/.uci/$pkg" ]
+        cp "$d/$pkg" "$d/$pkg.next"
+        mv "$d/$pkg.next" "/tmp/.uci/$pkg"
+    done
+    unchanged
+    connections_ok || fail "Connection baseline changed before reload."
+    if [ "$stage" != wifi ]; then fw4 check; fi
+    continuing
+    touch "$d/reload"
+    if [ "$stage" = convert ]; then
+        for svc in dnsmasq odhcpd; do
+            if [ -f "$d/$svc.active" ]; then "/etc/init.d/$svc" stop; fi
+        done
+    fi
+    if [ "$stage" = wifi ]; then wifi reload; else ubus call network reload; fi
+    sleep 8
+    continuing
+    if [ "$stage" != wifi ]; then
+        fw4 check
+        if [ -f /var/run/fw4.state ]; then fw4 reload; else fw4 start; fi
+    fi
+    if [ "$stage" = router ] && [ "$dhcp" = yes ]; then
+        /etc/init.d/dnsmasq reload
+        sleep 3
+    fi
+    tries=0
+    until check_runtime; do
+        continuing
+        tries=$((tries+1))
+        [ "$stage" = wifi ] && [ "$tries" -lt 25 ] || fail "Runtime checks failed."
+        sleep 5
+    done
+    unchanged
+    continuing
+    wait_connections || fail "An existing connection changed. Reverting this stage."
+    continuing
+    mark testing
+    trap - EXIT
+}
+confirm_trial() {
+    lock
+    [ "$(state)" = testing ] || fail "No stage ready to save."
+    continuing
+    unchanged || fail "Another edit detected. Inspect pending changes."
+    check_runtime || fail "Runtime checks failed. Stop this trial."
+    if ! connections_ok; then
+        touch "$d/stop"
+        launch undo
+        fail "An existing connection changed. Rollback requested."
+    fi
+    mark saving
+    trap 'trap - EXIT; restore' EXIT
+    if [ "$stage" = convert ]; then
+        for svc in dnsmasq odhcpd; do
+            if [ -f "$d/$svc.enabled" ]; then "/etc/init.d/$svc" disable; fi
+        done
+    fi
+    if [ "$stage" != wifi ] && [ ! -e "$d/was_enabled" ]; then
+        touch "$d/enabling"
+        /etc/init.d/firewall enable
+    fi
+    if [ "$stage" != wifi ]; then /etc/init.d/firewall enabled; fi
+    for pkg in $pkgs; do
+        continuing
+        same "$d/$pkg" "/tmp/.uci/$pkg"
+        same "$back/$pkg" "/etc/config/$pkg"
+        uci commit "$pkg"
+        cp "/etc/config/$pkg" "$d/saved.$pkg"
+        [ -z "$(uci changes "$pkg")" ]
+    done
+    check_runtime
+    connections_ok
+    mark saved
+    trap - EXIT
+    wipe
+    cancel_guard
+    echo "Saved this stage only. You can stop here. Backup $back."
+}
+status() {
+    inventory
+    if [ -n "$(current)" ]; then
+        load_trial "$(current)"
+        echo "Trial $token   $(state)   $stage $net   Backup $back"
+        if active; then
+            remaining=$(left)
+            echo "Timer $((remaining > 0 ? remaining : 0)) seconds remaining. Last 60 seconds reserved for rollback."
+            if ! guard_ok; then echo "Guard inactive. Inspect immediately."; fi
+            if [ "$(state)" = testing ]; then echo "After testing, run vlan-manager confirm $token"; fi
+            echo "Undo this stage only with vlan-manager stop $token"
+        fi
+    fi
+}
+ask() {
+    printf '%s (q to stop): ' "$1" >/dev/tty
+    IFS= read -r answer </dev/tty
+    [ "$answer" != q ] || fail "Stopped without changes."
+}
+wizard() {
+    inventory
+    ask "Stage [convert, router, ap, ports, wifi, address]"
+    choice=$answer
+    case "$choice" in
+        convert)
+            ask "New private AP IPv4 address on /24"; new=$answer
+            ask "Upstream gateway address"
+            start_trial convert "ip=$new" "peer=$answer"; return ;;
+        router|ap|ports) ask "Profile [iot, guest, cctv, mgmt, custom]"; kind=$answer ;;
+        address) kind=mgmt ;;
+        wifi) ask "Network [home, iot, guest, cctv, custom]"; kind=$answer ;;
+        *) fail "Stopped without changes." ;;
+    esac
+    number=
+    if [ "$kind" != home ]; then
+        ask "VLAN ID [Enter for IoT 20, Guest 30, CCTV 40 or Management 99]"
+        number=$answer
+    fi
+    set -- "$choice" "profile=$kind" "vid=$number"
+    case "$choice" in
+        ap|router|ports)
+            ask "Tagged port names, comma separated. Include uplink on AP"
+            set -- "$@" "tagged=$answer"
+            ask "Access ports to move out of Home, comma separated [Enter for none]"
+            set -- "$@" "access=$answer"
+            if [ "$choice" = router ]; then
+                ask "New VLAN gateway IPv4 ending in .1"
+                set -- "$@" "ip=$answer"
+                ask "Run DHCP [yes/no, default no]"
+                set -- "$@" "dhcp=${answer:-no}"
+                case "$kind" in
+                    mgmt|cctv|custom) ask "Trusted Home IP or, for mgmt, admin IP on Management [Enter to deny]"
+                        set -- "$@" "peer=$answer" ;;
+                esac
+            fi ;;
+        address)
+            ask "New management IP on this AP"; set -- "$@" "ip=$answer"
+            ask "Trusted admin IP on management VLAN"; set -- "$@" "peer=$answer" ;;
+        wifi)
+            ask "Wi-Fi name"; set -- "$@" "ssid=$answer"
+            ask "Band [2g, 5g, all]"; set -- "$@" "band=${answer:-all}" ;;
+    esac
+    start_trial "$@"
+}
+[ "$(id -u)" = 0 ] || fail "Run as root."
+if [ ! -d "$base" ]; then mkdir -m 700 "$base"; fi
+[ ! -L "$base" ] && ls -nd "$base" | awk '$1=="drwx------" && $3==0 {ok=1} END {exit !ok}' || fail "Unsafe runtime directory."
+action=${1:-status}
+if [ "$#" -gt 0 ]; then shift; fi
+input=tty
+case "$action" in
+    status) status ;;
+    setup) wizard ;;
+    plan) prepare "$@"; snapshot_connections || fail "Check active links before trying this stage." ;;
+    trial) start_trial "$@" ;;
+    _stdin) input=pipe; start_trial "$@" ;;
+    confirm) load_trial "${1:-}"; confirm_trial ;;
+    stop|rollback)
+        if [ -z "$(current)" ]; then echo "No current stage."; exit 0; fi
+        load_trial "${1:-$(current)}"
+        if ! active; then echo "No unsaved stage."; exit 0; fi
+        touch "$d/stop"
+        launch undo
+        echo "Stop requested. Check vlan-manager status." ;;
+    _undo)
+        load_trial "${1:-}"
+        lock
+        if active; then restore; fi
+        cancel_guard ;;
+    _guard)
+        load_trial "${1:-}"
+        [ "$(state)" = starting ] || fail "Trial already started."
+        echo "$$" >"$d/armed"
+        sleep 900
+        lock
+        if active; then restore; fi ;;
+    _apply) load_trial "${1:-}"; apply_trial ;;
+    *) fail "Use vlan-manager setup | status | plan STAGE [options] | trial STAGE [options] | confirm ID | stop [ID]" ;;
+esac
