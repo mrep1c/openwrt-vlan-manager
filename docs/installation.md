@@ -1,6 +1,32 @@
 # Installation
 
-## Before you start
+## One-command install over SSH
+
+Use this for a fresh install or an upgrade from **v1.0.0-r1** on OpenWrt 25.12.x. The device needs HTTPS access to GitHub and working package feeds for missing dependencies. For a device without internet access, use the [Windows bundle](#windows-installation) or [manual installation](#manual-installation).
+
+1. Back up the device and keep a wired management path. Finish or revert any active VLAN Manager trial.
+2. Log in over SSH as `root`. Check that you are on the intended router or AP.
+3. Copy this entire line into the OpenWrt shell. Run it separately on each device.
+
+```sh
+(f=$(mktemp) || exit 1; trap 'rm -f "$f"' EXIT; wget -O "$f" https://raw.githubusercontent.com/mrep1c/openwrt-vlan-manager/v1.0.1/install.sh && echo "8d9ce69274f9e2d91f1e14b778278d6be69d7ecfe6b0fa4f931a4e472962e110  $f" | sha256sum -c - && sh "$f")
+```
+
+The command downloads the [v1.0.1 installer](https://github.com/mrep1c/openwrt-vlan-manager/blob/v1.0.1/install.sh) to a temporary file and verifies its SHA-256 before running it. The script checks the firmware and trial state, verifies the APK and installs missing dependencies from your configured feeds with normal signature verification. Only the verified local APK uses `--allow-untrusted`. The script checks the registered RPC methods and cleans up the downloads. Repeating the command checks an existing v1.0.1 installation. It never starts a VLAN trial.
+
+### Verify installation
+
+Look for `VLAN Manager 1.0.1-r1 is installed.` Sign back in to LuCI, refresh the page and open **Network → VLAN Manager**. For SSH-only use, inspect the current layout with `vlan-manager status`, then run `vlan-manager setup`.
+
+```sh
+apk --no-network list --installed luci-app-vlan-manager
+ubus -v list vlan-manager
+vlan-manager status
+```
+
+The package list should show `luci-app-vlan-manager-1.0.1-r1`. The `trial` method should include `review`. See [configuration and recovery](operations.md) before applying your first stage.
+
+## Prerequisites for manual or offline installation
 
 Use an OpenWrt 25.12.x device you administer. Confirm the LAN address and wired port names. Save a current configuration backup **outside** the device. Keep a spare wired management path. Do not connect an unconfigured router's LAN to an existing production LAN. See [factory conversion](operations.md#factory-conversion) for the isolated procedure.
 
@@ -27,15 +53,13 @@ Do not replace the system's trusted signing keys. If the router has no internet 
 
 ## Obtain the release
 
-These examples use the 1.0.1 source version. If that version is unavailable, follow the [local build instructions](../CONTRIBUTING.md#build) to obtain this revision. Verify the package version and do not substitute an older release.
+Use the [v1.0.1 release assets](https://github.com/mrep1c/openwrt-vlan-manager/releases/tag/v1.0.1). GitHub's automatic source archives contain source code only.
 
-Download files from [GitHub Releases](https://github.com/mrep1c/openwrt-vlan-manager/releases). Select the actual APK or Windows bundle under **Assets**. The automatically generated source archives do not contain the APK.
-
-| File | Purpose |
+| Download | Purpose |
 | --- | --- |
-| `luci-app-vlan-manager-1.0.1-r1.apk` | Architecture-independent OpenWrt package |
-| `VLAN-Manager-1.0.1-Windows.zip` | APK, checksum, Windows launcher and guides |
-| `SHA256SUMS` | Checksums of both downloadable files |
+| [luci-app-vlan-manager-1.0.1-r1.apk](https://github.com/mrep1c/openwrt-vlan-manager/releases/download/v1.0.1/luci-app-vlan-manager-1.0.1-r1.apk) | OpenWrt package for manual installation |
+| [VLAN-Manager-1.0.1-Windows.zip](https://github.com/mrep1c/openwrt-vlan-manager/releases/download/v1.0.1/VLAN-Manager-1.0.1-Windows.zip) | APK, checksum, Windows launcher and guides |
+| [SHA256SUMS](https://github.com/mrep1c/openwrt-vlan-manager/releases/download/v1.0.1/SHA256SUMS) | SHA-256 digests for the APK and ZIP |
 
 The APK is unsigned. Compare the downloaded file's SHA-256 with the release notes over a trusted connection. A checksum catches corruption. It cannot independently authenticate the publisher. Build with your own keys if your environment requires a signed package.
 
@@ -72,12 +96,22 @@ vlan-manager status
 ubus list vlan-manager
 ```
 
-The installation hook reloads rpcd. If LuCI is installed, sign in again over trusted HTTPS. Go to **Network → VLAN Manager**. If the menu is missing, reload rpcd with `/etc/init.d/rpcd reload`, sign in again and refresh the page. For CLI use, run `vlan-manager setup` in the SSH terminal.
+After a manual upgrade, run `/etc/init.d/rpcd reload` so LuCI uses the new RPC methods. Follow [Verify installation](#verify-installation).
 
 ## Upgrade and removal
 
-Finish or roll back every active trial first. Confirm that status shows no unsaved stage. Back up the device. Install a newer verified APK using the manual method. Do not force a downgrade or replace package files mid-trial.
+Finish or roll back every active trial first. Check `vlan-manager status` and back up the device. Use the [one-command installer](#one-command-install-over-ssh) to upgrade v1.0.0-r1 or install the new APK manually. The Windows launcher stops if a package is already installed. Avoid downgrades and package changes mid-trial.
 
 To uninstall, run `apk del luci-app-vlan-manager` and sign in to LuCI again. Committed UCI settings and private recovery backups remain on the device. Removing the tool does not undo saved VLAN changes.
+
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Download or TLS error | Check the clock with `date`, DNS, internet access and CA certificates. Use the offline method if GitHub is unavailable. Keep certificate checks enabled. |
+| Checksum mismatch | Stop. Compare the file with the release digest and retry from the official URL. Never skip the hash check. |
+| Missing dependencies or failed `apk update` | Check free space and the signed feeds for this firmware. Install the missing packages, then repeat the command. |
+| Active trial or operation | Check `vlan-manager status`. Let any save or rollback finish. Resolve an outstanding trial before upgrading. |
+| Old or missing LuCI controls | Run `/etc/init.d/rpcd reload`, sign in again, then hard-refresh the browser. Check `ubus -v list vlan-manager` for `review`. |
 
 Continue with the [configuration and recovery guide](operations.md).

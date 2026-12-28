@@ -20,6 +20,7 @@ jobs:
           for script in root/usr/sbin/vlan-manager root/usr/libexec/rpcd/vlan-manager root/usr/share/vlan-manager/connections.sh; do
             busybox ash -n "$script"
           done
+          busybox ash -n install.sh
           sh -n build.sh
           sh -n tests/openwrt.sh
           python3 tests/bundle.py

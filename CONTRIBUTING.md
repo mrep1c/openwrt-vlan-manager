@@ -39,6 +39,8 @@ The Makefile supplies the version, release number, dependencies and runtime file
 python3 tests/bundle.py ../luci-app-vlan-manager-1.0.1-r1.apk
 ```
 
+For a public release, finish testing the exact APK before updating `version`, `release` and `digest` in `install.sh`. Compute `sha256sum install.sh` with LF line endings. Update the versioned raw URL and installer digest in both one-line examples. Run `python3 tests/bundle.py ../luci-app-vlan-manager-1.0.1-r1.apk --release` with the release filename. This verifies the pinned APK and bundles the updated guides. Publish those exact files from the matching tag. Rebuilding an APK can change its digest.
+
 On Windows, extract the ZIP and run `./Install-VLAN-Manager.ps1 -VerifyOnly` from the extracted directory. Compare the ZIP and APK hashes independently against the external file. Verify that a damaged copy fails before any SSH connection.
 
 ## Virtual OpenWrt test
