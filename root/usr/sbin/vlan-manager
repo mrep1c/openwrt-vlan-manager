@@ -26,6 +26,14 @@ unused() { if has "$1"; then fail "$1 already exists. No replacement made."; fi;
 clean() {
     pending=$(uci changes) || fail "Cannot check UCI."
     [ -z "$pending" ] || fail "Resolve pending UCI edits first."
+    check_sessions
+}
+check_sessions() {
+    ( set +f
+      for file in /var/run/rpcd/uci-*/network /var/run/rpcd/uci-*/firewall /var/run/rpcd/uci-*/dhcp /var/run/rpcd/uci-*/wireless; do
+          [ ! -s "$file" ] || exit 1
+      done
+    ) || fail "Resolve pending LuCI edits in all sessions first."
 }
 . /usr/share/vlan-manager/connections.sh
 in_list() { case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
@@ -37,24 +45,55 @@ valid_ip() {
         END{exit (bad || $4<1 || $4>254 || !($1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168)))}'
 }
 private() { valid_ip "$1" || fail "Use a private IPv4 host address (.1 to .254)."; }
-# A broader route than /24 also conflicts. Ignore the default route.
+# Compare both live routes and configured prefixes, even on offline links.
 check_overlap() {
     routes=$(ip -4 route show table all) || fail "Cannot inspect routes."
-    printf '%s\n' "$routes" | awk -v ip="$1" '
-      function num(v, a) {split(v,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+    printf '%s\n' "$routes" | awk '
       {r=$1; if(r~/^(broadcast|local|blackhole|unreachable|prohibit|throw)$/) r=$2
-       if(r!~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/) next
-       n=split(r,a,"/"); mask=n==1?32:a[2]+0; if(!mask) next
-       block=1
-       for(k=(mask<24?mask:24);k<32;k++) block*=2
-       if(int(num(ip)/block)==int(num(a[1])/block)) found=1}
-      END{exit found}' || fail "Subnet overlaps a route or local address."
+       if(r~/^[0-9]+\./) print r}' >"$d/prefixes"
     for intf in $(sections network interface); do
+        mask=$(get "network.$intf.netmask")
         for other in $(get "network.$intf.ipaddr"); do
-            [ "${other%.*}" != "${1%.*}" ] || fail "Subnet already configured."
+            printf '%s %s\n' "$other" "$mask" >>"$d/prefixes"
         done
+        if [ "$(get "network.$intf.proto")" = wireguard ]; then
+            for wgpeer in $(sections network "wireguard_$intf"); do
+                [ "$(get "network.$wgpeer.route_allowed_ips")" = 1 ] || continue
+                for range in $(get "network.$wgpeer.allowed_ips"); do
+                    printf '%s\n' "$range" >>"$d/prefixes"
+                done
+            done
+        fi
     done
+    for route in $(sections network route); do
+        printf '%s %s\n' "$(get "network.$route.target")" "$(get "network.$route.netmask")" >>"$d/prefixes"
+    done
+    awk -v ip="$1" '
+      function num(v, a) {split(v,a,".");return ((a[1]*256+a[2])*256+a[3])*256+a[4]}
+      $1~/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ {
+        n=split($1,a,"/"); mask=n==2?a[2]:($2==""?32:$2)
+        if(index(mask,".")) {
+            size=4294967296-num(mask); mask=32
+            while(size>1 && size%2==0) {size/=2; mask--}
+            if(size!=1) bad=1
+        }
+        if(mask!~/^[0-9]+$/ || mask>32) bad=1
+        if(!mask) next
+        block=1
+        for(k=(mask<24?mask:24);k<32;k++) block*=2
+        if(int(num(ip)/block)==int(num(a[1])/block)) bad=1}
+      END{exit bad}' "$d/prefixes" || fail "Subnet overlaps a route or local address, or a mask needs review."
+    rm -f "$d/prefixes"
 }
+# Bind approval to the options, committed inputs and current port inventory.
+review_id() (
+    for pkg in network firewall dhcp wireless; do
+        if [ -f "/etc/config/$pkg" ]; then sha256sum "/etc/config/$pkg" || exit 1; fi
+    done >"$d/review"
+    inventory >>"$d/review"
+    printf '%s\n' "$stage" "$profile" "$vid" "$tagged" "$access" "$ipaddr" "$peer" "$dhcp" "$ssid" "$band" "$uplink" "$protect" >>"$d/review"
+    sha256sum <"$d/review" | cut -d' ' -f1
+)
 put() { uci -q -t "$d" set "$1=$2"; }
 add() { uci -q -t "$d" add_list "$1=$2"; }
 drop() { if uci -q -t "$d" get "$1" >/dev/null; then uci -t "$d" delete "$1"; fi; }
@@ -97,10 +136,11 @@ parse() {
     stage=${1:-}
     [ "$#" -gt 0 ] || fail "Choose a stage."
     shift
-    profile= vid= tagged= access= ipaddr= peer= dhcp=no ssid= band=all
+    profile= vid= tagged= access= ipaddr= peer= dhcp=no ssid= band=all uplink= protect=
     for arg in "$@"; do
         v=${arg#*=}
         case "$arg" in
+            uplink=*) uplink=$v ;; protect=*) protect=$v ;;
             profile=*) profile=$v ;; vid=*) vid=$v ;; tagged=*) tagged=$v ;; access=*) access=$v ;;
             ip=*) ipaddr=$v ;; peer=*) peer=$v ;; dhcp=*) dhcp=$v ;; ssid=*) ssid=$v ;; band=*) band=$v ;;
             *) fail "Unknown option." ;;
@@ -123,7 +163,7 @@ parse() {
 base_checks() {
     clean
     grep -q "^DISTRIB_RELEASE='25\.12\." /etc/openwrt_release || fail "Requires OpenWrt 25.12.x."
-    for tool in uci nft fw4 flock sha256sum ubus jsonfilter ip; do command -v "$tool" >/dev/null || fail "Missing $tool."; done
+    for tool in uci nft fw4 flock sha256sum ubus jsonfilter ip setsid; do command -v "$tool" >/dev/null || fail "Missing $tool."; done
     [ -z "$(sections network switch)$(sections network switch_vlan)" ] || fail "Legacy swconfig needs manual setup."
     dev=$(get network.lan.device)
     eq network.lan.proto static
@@ -133,6 +173,13 @@ base_checks() {
     lan_zone=$(unique firewall zone lan) || fail "Expected one LAN firewall zone."
     eq "firewall.$lan_zone.input" ACCEPT
     in_list lan "$(get "firewall.$lan_zone.network")" || fail "No LAN zone binding."
+    case "$(get 'firewall.@defaults[0].forward')" in
+        REJECT|DROP) ;;
+        *) fail "Restricted VLANs require a global firewall forwarding policy of REJECT or DROP. Review it manually." ;;
+    esac
+    if nft list table inet fw4 >/dev/null 2>&1; then
+        forward_safe || fail "Active firewall permits unrestricted forwarding. Review policy and global rules."
+    fi
     target=$dev
     radios=
     tags=
@@ -198,16 +245,39 @@ port_lists() {
         seen="$seen $p"
     done
     [ -n "$seen" ] || fail "Choose a tagged trunk or an access port."
+    set -- $tags
     if [ "$stage" = ap ]; then
-        set -- $tags
         [ "$#" -gt 0 ] || fail "AP needs a tagged uplink."
-        live=no
-        for p in $tags; do
-            if [ "$(cat "/sys/class/net/$p/carrier" 2>/dev/null)" = 1 ]; then live=yes; fi
-        done
-        [ "$live" = yes ] || fail "No tagged uplink has carrier."
+        if [ -z "$uplink" ] && [ "$#" = 1 ]; then uplink=$1; fi
+        [ -n "$uplink" ] || fail "Identify the required uplink among the selected trunks."
+    fi
+    if [ -n "$uplink" ]; then
+        safe_name "$uplink" && in_list "$uplink" "$tags" || fail "Required link must be a selected tagged port."
+        carrier "$uplink" || fail "Required port $uplink has no link."
+        echo "Required link $uplink."
+    fi
+    if [ -n "$untag" ]; then
+        case "$protect" in
+            local) echo "You confirmed an independent console or wireless management path." ;;
+            *) safe_name "$protect" && in_list "$protect:u*" "$(get network.home_ports.ports)" ||
+                    { [ "$dev" = br-lan ] && safe_name "$protect" && in_list "$protect" "$wired"; } ||
+                    fail "Identify a Home management port with protect=PORT, or use protect=local for independent access."
+               carrier "$protect" || fail "Protected management port is down."
+               if in_list "$protect" "$untag"; then fail "Cannot move the protected management port."; fi
+               echo "Keep Home management on $protect." ;;
+        esac
+        if [ -n "${SSH_CLIENT:-}" ]; then
+            client=${SSH_CLIENT%% *}
+            mac=$(ip neigh show to "$client" dev "$dev" 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="lladdr") print $(i+1)}' | head -1)
+            if [ -n "$mac" ]; then
+                for port in $(bridge fdb show br br-lan | awk -v addr="$mac" '$1==addr&&$2=="dev" {print $3}'); do
+                    if in_list "$port" "$untag"; then fail "Port $port carries your SSH session."; fi
+                done
+            fi
+        fi
     fi
 }
+carrier() { [ "$(cat "/sys/class/net/$1/carrier" 2>/dev/null)" = 1 ]; }
 bridge_stage() {
     bridge_layout
     for file in /proc/sys/net/bridge/bridge-nf-call-iptables /proc/sys/net/bridge/bridge-nf-call-ip6tables; do
@@ -350,7 +420,7 @@ router_policy() {
         rule dhcp "$net" udp ACCEPT
         put "$r.src_port" 68
         put "$r.dest_port" 67
-        echo "DHCP .100 through .199 for $lease. Check static addresses for conflicts."
+        echo "DHCP .100 through .199 for $lease. Check static addresses for conflicts. Test a client lease and any configured DNS before saving."
     else
         echo "Static clients only. No DHCP pool."
     fi
@@ -423,6 +493,9 @@ vlan() {
             [ "$stage" = router ] && safe_name "$dev" && [ -e "/sys/class/net/$dev" ] &&
                 [ ! -d "/sys/class/net/$dev/bridge" ] || fail "Unsupported LAN layout."
             [ "$tagged" = "$dev" ] && [ -z "$access" ] || fail "A single LAN device accepts only its own tagged trunk."
+            [ -z "$uplink" ] || [ "$uplink" = "$dev" ] || fail "Select the LAN trunk."
+            carrier "$dev" || fail "LAN trunk $dev has no link."
+            tags=$dev
             raw=yes
             target="$dev.$vid"
             [ "${#target}" -le 15 ] && [ ! -e "/sys/class/net/$target" ] || fail "VLAN device already exists or name too long."
@@ -438,7 +511,8 @@ vlan() {
     else
         put "network.$net.proto" none
         if [ "$(get "firewall.$lan_zone.masq")" = 1 ] && ! nft list table inet fw4 >/dev/null 2>&1; then
-            [ "$(get "firewall.$lan_zone.network")" = lan ] || fail "Review disabled firewall and shared LAN NAT before proceeding."
+            [ "$(get "firewall.$lan_zone.network")" = lan ] ||
+                fail "Shared LAN NAT on inactive firewall. Review these networks before enabling it: $(get "firewall.$lan_zone.network"). See the migration guide."
             put "firewall.$lan_zone.masq" 0
             echo "Disable dormant LAN masquerading before activating the firewall."
         fi
@@ -521,6 +595,7 @@ wifi_stage() {
     done
     [ -n "$radios" ] || fail "No supported radio on these bands."
     echo "Add $ssid on $radios, network $net, WPA2-CCMP. Existing protected SSIDs stay unchanged."
+    echo "Verify WPA2, actual association and isolation on every requested band with a client."
     if [ "$net" != lan ]; then echo "Enable wireless and bridge client isolation."; fi
 }
 password() {
@@ -563,6 +638,12 @@ build_stage() {
         address) address ;;
         wifi) wifi_stage ;;
     esac
+    required=
+    for port in $tags $untag; do
+        if carrier "$port"; then required="${required:+$required }$port"; fi
+    done
+    if [ -n "$untag" ] && [ "$protect" != local ]; then required="$required $protect"; fi
+    if [ -n "$required" ]; then echo "Keep live links connected: $required"; fi
     echo "Existing interfaces, bridge membership and VPN peers will be checked during the trial."
     pkgs=
     for pkg in firewall dhcp network wireless; do
@@ -570,35 +651,102 @@ build_stage() {
     done
     [ -n "$pkgs" ] || fail "No changes."
     echo "Only $pkgs will be staged. A reload may interrupt access."
+    df -k /root | awk 'END {print "Backup storage available (KiB) " $(NF-2)}'
     echo "Save this stage after tests or stop to undo it. Timeout 15 minutes."
 }
+# A zone's forward policy only protects traffic within that zone. Require a
+# restrictive base chain and reject global allow rules outside zone dispatch.
+forward_safe() {
+    nft list chain inet fw4 forward | awk '
+      /hook forward/ && /policy drop;/ {safe=1}
+      /ct state vmap/ && /established/ && /related/ && !/new[ ]*:[ ]*accept/ {next}
+      /ct state (established,related|related,established) accept/ {next}
+      /(^|[[:space:]])(accept|jump accept_[^ ]*|goto accept_[^ ]*)([;[:space:]]|$)/ {bad=1}
+      END{exit !(safe && !bad)}'
+}
 fw_bound() {
+    forward_safe || return 1
     case "$(get "firewall.$net.input")" in DROP|REJECT) ;; *) return 1 ;; esac
     case "$(get "firewall.$net.forward")" in DROP|REJECT) ;; *) return 1 ;; esac
     nft list chain inet fw4 input | grep -F "\"$target\"" | grep -Fq "jump input_$net" &&
         nft list chain inet fw4 forward | grep -F "\"$target\"" | grep -Fq "jump forward_$net"
 }
 check_wifi() {
-    iw dev | VM_SSID="$ssid" awk '
-        $1=="Interface"{dev=$2}
-        $1=="ssid" {sub(/^[ \t]*ssid /,""); if($0==ENVIRON["VM_SSID"]) print dev}' >"$d/bss" || return 1
-    set -- $radios
-    [ "$(wc -l <"$d/bss")" -ge "$#" ] || return 1
-    while read -r iface; do
+    live=$(ubus -t 3 call network.wireless status) || return 1
+    seen=
+    for radio in $radios; do
+        # The same SSID can already be present on another band.
+        section="${net}_$radio"
+        iface=$(printf '%s' "$live" | jsonfilter -e "@[\"$radio\"].interfaces[@.section=\"$section\"].ifname") || return 1
+        valid_device "$iface" || return 1
+        if in_list "$iface" "$seen"; then return 1; fi
+        seen="$seen $iface"
+        iw dev "$iface" info | VM_SSID="$ssid" awk '
+            $1=="type" && $2=="AP" {ap=1}
+            $1=="ssid" {sub(/^[ \t]*ssid /,""); if($0==ENVIRON["VM_SSID"]) match_ssid=1}
+            END {exit !(ap && match_ssid)}' || return 1
         bridge vlan show dev "$iface" | awk -v id="$vid" '
-          $2==id && /PVID Egress Untagged/ {ok=1} END {exit !ok}' || return 1
-    done <"$d/bss"
+            $2==id && /PVID Egress Untagged/ {ok=1} END {exit !ok}' || return 1
+        if [ "$net" != lan ]; then
+            [ "$(cat "/sys/class/net/$iface/brport/isolated" 2>/dev/null)" = 1 ] ||
+                bridge -d link show dev "$iface" | grep -qw 'isolated on' || return 1
+        fi
+        if command -v hostapd_cli >/dev/null; then
+            ap_state=$(hostapd_cli -i "$iface" get_config 2>/dev/null) || return 1
+            printf '%s\n' "$ap_state" | grep -qx 'wpa=2' || return 1
+            printf '%s\n' "$ap_state" | grep -q '^key_mgmt=.*WPA-PSK' || return 1
+        fi
+    done
+}
+dhcp_ready() {
+    svc=$(ubus -t 3 call service list '{"name":"dnsmasq"}') || return 1
+    pids=$(printf '%s' "$svc" | jsonfilter -e '@.dnsmasq.instances[@.running=true].pid') || return 1
+    [ -n "$pids" ] || return 1
+    pids=$(printf '%s' "$pids" | tr '\n' ' ')
+    # procd may report the jail supervisor. Match the actual dnsmasq process
+    # to that instance and reject a process predating the new pool.
+    for pid in $(pidof dnsmasq); do
+        if in_list "$pid" "$(cat "$d/old_dns")"; then continue; fi
+        ancestor=$pid
+        depth=0
+        while ! in_list "$ancestor" "$pids" && [ "$depth" -lt 3 ]; do
+            ancestor=$(awk '{print $4}' "/proc/$ancestor/stat" 2>/dev/null) || break
+            case "$ancestor" in ''|0|1|*[!0-9]*) break ;; esac
+            depth=$((depth+1))
+        done
+        in_list "$ancestor" "$pids" || continue
+        case "$pid" in ''|*[!0-9]*) continue ;; esac
+        [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = dnsmasq ] || continue
+        conf=$(tr '\000' '\n' <"/proc/$pid/cmdline" | awk 'prev=="-C"{print;exit} {prev=$0}')
+        case "$conf" in /var/etc/dnsmasq.conf.*) ;; *) continue ;; esac
+        grep -Fq "dhcp-range=set:$net,${ipaddr%.*}.100,${ipaddr%.*}.199," "$conf" || continue
+        if [ "$profile" = guest ] || [ "$profile" = iot ]; then
+            grep -Fxq "dhcp-option=$net,6,$ipaddr" "$conf" || continue
+        fi
+        return 0
+    done
+    return 1
 }
 check_runtime() {
-    [ "$(mgmt "$(get network.lan.device)")" = "$nextaddr" ] || return 1
-
+    for port in $required; do
+        if ! carrier "$port"; then reason "Previously live port $port is down."; return 1; fi
+    done
+    [ "$(mgmt "$(get network.lan.device)")" = "$nextaddr" ] ||
+        { reason "Home address check failed. Check the management interface."; return 1; }
+    forward_safe || { reason "The active forwarding policy or a global allow rule is unsafe."; return 1; }
     if [ "$stage" = convert ]; then
         if pidof dnsmasq >/dev/null || pidof odhcpd >/dev/null; then return 1; fi
         nft list chain inet fw4 input_lan | grep -q accept_from_lan || return 1
         return 0
     fi
-    if [ "$net" != lan ]; then fw_bound || return 1; fi
-    if [ "$stage" = wifi ]; then check_wifi; return; fi
+    if [ "$net" != lan ]; then
+        fw_bound || { reason "Missing or unsafe firewall binding for $net. Inspect the active firewall."; return 1; }
+    fi
+    if [ "$stage" = wifi ]; then
+        check_wifi || { reason "Waiting for all requested Wi-Fi radios, VLAN membership and isolation. Check wireless status."; return 1; }
+        rm -f "$d/reason"
+        return 0
+    fi
     if [ "$stage" = router ] || [ "$stage" = address ]; then
         [ "$(mgmt "$target")" = "$ipaddr/24" ] || return 1
     fi
@@ -610,8 +758,7 @@ check_runtime() {
              END{exit !(block && allow>block)}' || return 1
         fi
         if [ "$dhcp" = yes ]; then
-            pidof dnsmasq >/dev/null || return 1
-            (set +f; grep -Fq "${ipaddr%.*}.100,${ipaddr%.*}.199," /var/etc/dnsmasq.conf.*) || return 1
+            dhcp_ready || { reason "No matching active dnsmasq instance and pool. Verify DHCP service."; return 1; }
         fi
     fi
     if [ "$raw" = no ]; then
@@ -655,6 +802,9 @@ load_trial() {
         read -r target; read -r nextaddr; read -r ipaddr; read -r dhcp
         read -r tags; read -r untag; read -r raw; read -r radios
         IFS= read -r ssid
+        # A terminal receipt can survive an upgrade from 1.0.0.
+        read -r required || required=
+        read -r dev || dev=
     } <"$d/meta"
 }
 same() {
@@ -678,28 +828,76 @@ guard_ok() {
 cancel_guard() {
     ubus call service delete "{\"name\":\"vlan-manager-guard-$token\"}" >/dev/null 2>&1 || :
 }
+reason() { printf '%s\n' "$*" >"$d/reason"; }
+phase() { printf '%s\n' "$1" >"$d/phase"; }
+# Prepare exact post-commit hashes before touching live UCI. The backup and
+# manifest survive reboot. No additional persistent copy of new keys is needed.
+fingerprint() { sha256sum <"$1" | cut -d' ' -f1; }
+expected_file() {
+    [ -s "$back/$1.sha256" ] && [ -s "/etc/config/$1" ] &&
+        [ "$(fingerprint "/etc/config/$1")" = "$(cat "$back/$1.sha256")" ]
+}
+prepare_commit() {
+    mkdir "$d/files" "$d/deltas"
+    for pkg in $pkgs; do
+        cp "$back/$pkg" "$d/files/$pkg"
+        cp "$d/$pkg" "$d/deltas/$pkg"
+        uci -c "$d/files" -t "$d/deltas" commit "$pkg"
+        test -s "$d/files/$pkg"
+        test ! -s "$d/deltas/$pkg"
+        fingerprint "$d/files/$pkg" >"$back/$pkg.sha256"
+        test "$(wc -c <"$back/$pkg.sha256")" = 65
+        rm -f "$d/files/$pkg" "$d/deltas/$pkg"
+    done
+    rmdir "$d/files" "$d/deltas"
+    {
+        echo "stage $stage"
+        echo "packages $pkgs"
+        for svc in firewall dnsmasq odhcpd; do
+            script="/etc/init.d/$svc"
+            [ -x "$script" ] || continue
+            if "$script" enabled; then enabled=yes; else enabled=no; fi
+            if [ "$svc" = firewall ]; then
+                if [ -e "$d/was_active" ]; then running=yes; else running=no; fi
+            elif pidof "$svc" >/dev/null; then running=yes; else running=no; fi
+            echo "$svc enabled=$enabled running=$running"
+        done
+    } >"$back/manifest"
+    echo prepared >"$back/progress"
+}
 wipe() {
-    rm -f "$d/wireless" "$d/wireless.next" "$d/saved.wireless" "$d/online" "$d/links" "$d/members" "$d/routes" "$d/vpn" "$d/protected"
+    rm -f "$d/old_dns" "$d/wireless" "$d/wireless.next" "$d/online" "$d/links" "$d/members" "$d/routes" "$d/vpn" "$d/protected" "$d/review" "$d/prefixes"
+    for p in network firewall dhcp wireless; do
+        rm -f "$d/$p" "$d/$p.next" "$d/files/$p" "$d/deltas/$p"
+    done
+    rmdir "$d/files" "$d/deltas" 2>/dev/null || :
+}
+# Check the entire edit set before reverting even one package. A changed
+# third-party draft must never produce a half-restored management address.
+can_restore() {
+    for pkg in $pkgs; do
+        file="/tmp/.uci/$pkg"
+        if [ -s "$file" ] && ! same "$file" "$d/$pkg"; then return 1; fi
+        if ! same "$back/$pkg" "/etc/config/$pkg"; then
+            [ -e "$d/write.$pkg" ] && expected_file "$pkg" || return 1
+        fi
+    done
 }
 restore() {
-    mark restoring
+    if ! can_restore; then
+        reason "Conflict in $pkg. No rollback files changed in this attempt. Inspect that package and the backup, then resolve only the unrelated edit and retry Stop."
+        return 1
+    fi
     bad=0
     for pkg in $pkgs; do
         file=/tmp/.uci/$pkg
         if [ -s "$file" ]; then
-            if same "$file" "$d/$pkg"; then
-                uci revert "$pkg" || bad=1
-            else
-                bad=1
-            fi
+            same "$file" "$d/$pkg" && uci revert "$pkg" || bad=1
         fi
         if ! same "$back/$pkg" "/etc/config/$pkg"; then
-            if same "$d/saved.$pkg" "/etc/config/$pkg" && [ ! -s "$file" ]; then
-                cp "$back/$pkg" "/etc/config/.vlan-manager-$token" &&
-                    mv "/etc/config/.vlan-manager-$token" "/etc/config/$pkg" || bad=1
-            else
-                bad=1
-            fi
+            [ ! -s "$file" ] && expected_file "$pkg" &&
+                cp -p "$back/$pkg" "/etc/config/.vlan-manager-$token" &&
+                mv "/etc/config/.vlan-manager-$token" "/etc/config/$pkg" || bad=1
         fi
     done
     if [ "$bad" = 0 ]; then
@@ -730,14 +928,124 @@ restore() {
         fi
         [ "$(mgmt "$(get network.lan.device)")" = "$addr" ] || bad=1
     fi
-    if [ "$bad" = 0 ]; then
-        wipe
+    [ "$bad" = 0 ]
+}
+# The supervisor owns fd 9. Service calls run in a separate process group
+# without that lock. The guard can recover a worker left by a lost session.
+decision_lock() { exec 8>"$d/decision"; flock -x 8; }
+decision_unlock() { exec 8>&-; }
+stop_worker() {
+    [ -s "$d/worker" ] || return 0
+    read -r child born <"$d/worker" || return 1
+    case "$child:$born" in *[!0-9:]*|:*) return 1 ;; esac
+    if [ -r "/proc/$child/stat" ]; then
+        live=$(awk '{print $5, $22}' "/proc/$child/stat" 2>/dev/null) || live=
+        if [ "$live" = "$child $born" ]; then
+            kill -KILL "-$child" 2>/dev/null || :
+            # Never race a worker stuck in kernel I/O with another writer.
+            attempts=0
+            while [ -r "/proc/$child/stat" ]; do
+                life=$(awk '{print $3, $22}' "/proc/$child/stat" 2>/dev/null) || break
+                case "$life" in "Z $born"|"X $born") break ;; esac
+                attempts=$((attempts+1))
+                [ "$attempts" -lt 4 ] || return 1
+                sleep 1
+            done
+        elif [ -n "$live" ]; then
+            return 1
+        fi
+    fi
+    rm -f "$d/worker"
+}
+run_worker() {
+    job=$1
+    began=$(now)
+    setsid "$self" _work "$token" "$job" 9>&- </dev/null >/dev/null 2>&1 &
+    child=$!
+    born=$(awk '{print $22}' "/proc/$child/stat" 2>/dev/null) || born=
+    if [ -n "$born" ]; then echo "$child $born" >"$d/worker"; fi
+    while kill -0 "$child" 2>/dev/null; do
+        elapsed=$(($(now)-began))
+        if [ "$elapsed" -ge 210 ] ||
+           { [ "$job" != restore ] && { [ "$(left)" -le 60 ] || [ -f "$d/stop" ]; }; }; then
+            if [ -e "$d/stop" ]; then reason "Stop requested."; else reason "Worker deadline reached during $job."; fi
+            stop_worker || return 1
+            return 1
+        fi
+        sleep 1
+    done
+    rc=0
+    wait "$child" || rc=$?
+    rm -f "$d/worker"
+    [ "$rc" = 0 ]
+}
+rollback_locked() {
+    if ! active; then return 0; fi
+    if ! stop_worker; then
+        reason "Unable to confirm the previous worker stopped. Inspect locally before retrying."
+        mark attention
+        return 1
+    fi
+    mark restoring
+    if run_worker restore; then
         mark reverted
+        wipe
+        echo reverted >"$back/progress" || :
         echo "Stage reverted. Recheck Home access and any dependent services."
     else
         mark attention
-        echo "Rollback incomplete or another edit detected. Inspect $back and UCI on this device." >&2
+        echo "Rollback incomplete. Check status and the backup before retrying." >&2
         return 1
+    fi
+}
+supervise() {
+    operation=$1
+    lock
+    [ "$token" = "$(current)" ] || fail "Stale trial ID."
+    if [ "$operation" = apply ]; then
+        [ "$(state)" = starting ] || fail "Trial no longer starting."
+        mark applying
+    else
+        [ "$(state)" = testing ] || fail "No stage ready to save."
+        continuing
+        decision_lock
+        if [ -e "$d/stop" ]; then decision_unlock; fail "Stop already requested."; fi
+        mark saving
+        decision_unlock
+    fi
+    phase "$operation"
+    if run_worker "$operation"; then
+        if [ "$operation" = apply ]; then
+            decision_lock
+            if [ ! -e "$d/stop" ]; then
+                mark testing
+                decision_unlock
+                return 0
+            fi
+            decision_unlock
+        else
+            mark saved
+            wipe
+            cancel_guard
+            echo "Saved this stage only. You can stop here. Backup $back."
+            return 0
+        fi
+    fi
+    [ -s "$d/reason" ] || reason "Check failed during $(cat "$d/phase"). Verify port roles, gateway and services before retrying."
+    rollback_locked && cancel_guard
+    return 1
+}
+# Keep one runtime receipt. Persistent backups are operator-managed.
+retire() {
+    old=$(current)
+    case "$old" in ''|*[!A-Za-z0-9]*) return 0 ;; esac
+    [ "$old" != "$token" ] || return 1
+    for name in guard apply undo; do
+        ubus -t 3 call service delete "{\"name\":\"vlan-manager-$name-$old\"}" >/dev/null 2>&1 || :
+    done
+    previous="$base/t.$old"
+    if [ -d "$previous" ] && [ ! -L "$previous" ]; then
+        ( set +f; rm -f "$previous"/*; rmdir "$previous" ) || :
     fi
 }
 prepare() {
@@ -749,10 +1057,14 @@ prepare() {
     token=${d##*.}
     trap 'wipe; rm -f "$d/network" "$d/firewall" "$d/dhcp" "$d/wireless"; rmdir "$d" 2>/dev/null || :' EXIT
     build_stage "$@"
+    review=$(review_id)
+    [ "${#review}" = 64 ] || fail "Cannot fingerprint the preview."
+    echo "Review $review"
 }
 start_trial() {
     lock
     prepare "$@"
+    if [ "${VM_REVIEW-$review}" != "$review" ]; then fail "Preview expired. Review this stage again."; fi
     if [ "$input" = tty ]; then
         word=TRIAL
         if [ "$stage" = convert ]; then word=CONVERT; fi
@@ -777,14 +1089,22 @@ start_trial() {
             if pidof "$svc" >/dev/null; then touch "$d/$svc.active"; fi
         done
     fi
+    if [ "$stage" = router ] && [ "$dhcp" = yes ]; then
+        pidof dnsmasq >"$d/old_dns" || fail "DHCP daemon disappeared."
+        test -s "$d/old_dns"
+    fi
+    prepare_commit
+    clean
+    [ "$(review_id)" = "$review" ] || fail "Configuration changed during preparation. Preview again."
     printf '%s\n' "$stage" "$profile" "$net" "$vid" "$target" "$nextaddr" "$ipaddr" "$dhcp" \
-        "$tags" "$untag" "$raw" "$radios" "$ssid" >"$d/meta"
+        "$tags" "$untag" "$raw" "$radios" "$ssid" "$required" "$dev" >"$d/meta"
     echo "$addr" >"$d/addr"
     echo "$pkgs" >"$d/packages"
     echo "$back" >"$d/backup"
     now >"$d/start"
     mark starting
     echo "$token" >"$base/next"
+    retire
     mv "$base/next" "$base/current"
     trap 'mark aborted; wipe; cancel_guard' EXIT
     launch guard
@@ -799,10 +1119,7 @@ continuing() {
     [ ! -e "$d/stop" ] && [ "$(left)" -gt 60 ] && guard_ok || fail "Stopped or timer unavailable."
 }
 apply_trial() {
-    lock
-    [ "$(state)" = starting ] || fail "Trial no longer starting."
-    trap 'trap - EXIT; restore' EXIT
-    mark applying
+    phase "staging"
     continuing
     clean
     mkdir -p /tmp/.uci
@@ -813,9 +1130,11 @@ apply_trial() {
         mv "$d/$pkg.next" "/tmp/.uci/$pkg"
     done
     unchanged
+    phase "connection check before reload"
     connections_ok || fail "Connection baseline changed before reload."
     if [ "$stage" != wifi ]; then fw4 check; fi
     continuing
+    phase "network or Wi-Fi reload"
     touch "$d/reload"
     if [ "$stage" = convert ]; then
         for svc in dnsmasq odhcpd; do
@@ -832,7 +1151,15 @@ apply_trial() {
     if [ "$stage" = router ] && [ "$dhcp" = yes ]; then
         /etc/init.d/dnsmasq reload
         sleep 3
+        phase "DHCP initialization"
+        attempt=0
+        until dhcp_ready; do
+            attempt=$((attempt+1))
+            [ "$attempt" -lt 8 ] || { reason "No new active dnsmasq process for this DHCP pool. Check the service."; return 1; }
+            sleep 2
+        done
     fi
+    phase "VLAN, firewall and service validation"
     tries=0
     until check_runtime; do
         continuing
@@ -842,24 +1169,18 @@ apply_trial() {
     done
     unchanged
     continuing
+    phase "connection check after reload"
     wait_connections || fail "An existing connection changed. Reverting this stage."
     continuing
-    mark testing
-    trap - EXIT
 }
 confirm_trial() {
-    lock
-    [ "$(state)" = testing ] || fail "No stage ready to save."
+    phase "validation before save"
     continuing
+    check_sessions
     unchanged || fail "Another edit detected. Inspect pending changes."
-    check_runtime || fail "Runtime checks failed. Stop this trial."
-    if ! connections_ok; then
-        touch "$d/stop"
-        launch undo
-        fail "An existing connection changed. Rollback requested."
-    fi
-    mark saving
-    trap 'trap - EXIT; restore' EXIT
+    check_runtime || fail "Runtime checks failed."
+    connections_ok || fail "An existing connection changed."
+    phase "startup settings"
     if [ "$stage" = convert ]; then
         for svc in dnsmasq odhcpd; do
             if [ -f "$d/$svc.enabled" ]; then "/etc/init.d/$svc" disable; fi
@@ -874,29 +1195,39 @@ confirm_trial() {
         continuing
         same "$d/$pkg" "/tmp/.uci/$pkg"
         same "$back/$pkg" "/etc/config/$pkg"
+        phase "writing $pkg"
+        echo "writing $pkg" >"$back/progress"
+        touch "$d/write.$pkg"
         uci commit "$pkg"
-        cp "/etc/config/$pkg" "$d/saved.$pkg"
+        expected_file "$pkg"
         [ -z "$(uci changes "$pkg")" ]
     done
+    phase "validation after save"
+    for pkg in $pkgs; do expected_file "$pkg"; done
+    clean
     check_runtime
     connections_ok
-    mark saved
-    trap - EXIT
-    wipe
-    cancel_guard
-    echo "Saved this stage only. You can stop here. Backup $back."
+    echo saved >"$back/progress"
 }
 status() {
     inventory
+    df -k /root | awk 'END {print "Backup storage available (KiB) " $(NF-2)}'
     if [ -n "$(current)" ]; then
         load_trial "$(current)"
         echo "Trial $token   $(state)   $stage $net   Backup $back"
+        if [ -s "$d/reason" ]; then echo "Diagnostic: $(cat "$d/reason")"; fi
         if active; then
+            if [ "$dhcp" = yes ]; then echo "Client test required: obtain a fresh lease and check gateway and DNS."; fi
+            if [ "$stage" = wifi ]; then echo "Client test required: verify WPA2, association and isolation on every requested radio."; fi
+            echo "Original Home $addr. Current stage expects $nextaddr."
             remaining=$(left)
             echo "Timer $((remaining > 0 ? remaining : 0)) seconds remaining. Last 60 seconds reserved for rollback."
             if ! guard_ok; then echo "Guard inactive. Inspect immediately."; fi
             if [ "$(state)" = testing ]; then echo "After testing, run vlan-manager confirm $token"; fi
-            echo "Undo this stage only with vlan-manager stop $token"
+            case "$(state)" in
+                saving|restoring) echo "Operation in progress. Check status again." ;;
+                *) echo "Undo this stage only with vlan-manager stop $token" ;;
+            esac
         fi
     fi
 }
@@ -930,7 +1261,16 @@ wizard() {
             ask "Tagged port names, comma separated. Include uplink on AP"
             set -- "$@" "tagged=$answer"
             ask "Access ports to move out of Home, comma separated [Enter for none]"
+            access_input=$answer
             set -- "$@" "access=$answer"
+            if [ "$choice" = ap ]; then
+                ask "Required uplink name [Enter if only one trunk]"
+                set -- "$@" "uplink=$answer"
+            fi
+            if [ -n "$access_input" ]; then
+                ask "Protect Home management port [name, or local for console or independent wireless]"
+                set -- "$@" "protect=$answer"
+            fi
             if [ "$choice" = router ]; then
                 ask "New VLAN gateway IPv4 ending in .1"
                 set -- "$@" "ip=$answer"
@@ -962,26 +1302,41 @@ case "$action" in
     plan) prepare "$@"; snapshot_connections || fail "Check active links before trying this stage." ;;
     trial) start_trial "$@" ;;
     _stdin) input=pipe; start_trial "$@" ;;
-    confirm) load_trial "${1:-}"; confirm_trial ;;
+    confirm) load_trial "${1:-}"; supervise save ;;
     stop|rollback)
         if [ -z "$(current)" ]; then echo "No current stage."; exit 0; fi
         load_trial "${1:-$(current)}"
+        decision_lock
+        case "$(state)" in
+            saving) fail "Save has already started. Stop was not accepted. Check status." ;;
+            restoring) echo "Rollback already in progress."; exit 0 ;;
+        esac
         if ! active; then echo "No unsaved stage."; exit 0; fi
         touch "$d/stop"
+        decision_unlock
         launch undo
         echo "Stop requested. Check vlan-manager status." ;;
     _undo)
         load_trial "${1:-}"
         lock
-        if active; then restore; fi
+        rollback_locked
         cancel_guard ;;
     _guard)
         load_trial "${1:-}"
         [ "$(state)" = starting ] || fail "Trial already started."
         echo "$$" >"$d/armed"
         sleep 900
+        if active; then touch "$d/stop"; fi
         lock
-        if active; then restore; fi ;;
-    _apply) load_trial "${1:-}"; apply_trial ;;
+        if active; then reason "Trial deadline reached."; rollback_locked; fi ;;
+    _apply) load_trial "${1:-}"; supervise apply ;;
+    _work)
+        load_trial "${1:-}"
+        case "$2:$(state)" in
+            apply:applying) apply_trial ;;
+            save:saving) confirm_trial ;;
+            restore:restoring) restore ;;
+            *) fail "Unexpected worker state." ;;
+        esac ;;
     *) fail "Use vlan-manager setup | status | plan STAGE [options] | trial STAGE [options] | confirm ID | stop [ID]" ;;
 esac

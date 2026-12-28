@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-vlan-manager
-PKG_VERSION:=1.0.0
+PKG_VERSION:=1.0.1
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 
@@ -26,9 +26,9 @@ define Package/luci-app-vlan-manager/install
 	$(INSTALL_DIR) $(1)/www/luci-static/resources/view
 	$(INSTALL_BIN) ./root/usr/sbin/vlan-manager $(1)/usr/sbin/
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/vlan-manager $(1)/usr/libexec/rpcd/
-	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/*.json $(1)/usr/share/luci/menu.d/
-	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/*.json $(1)/usr/share/rpcd/acl.d/
-	$(INSTALL_DATA) ./root/www/luci-static/resources/view/*.js $(1)/www/luci-static/resources/view/
+	$(INSTALL_DATA) ./root/usr/share/luci/menu.d/luci-app-vlan-manager.json $(1)/usr/share/luci/menu.d/
+	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/luci-app-vlan-manager.json $(1)/usr/share/rpcd/acl.d/
+	$(INSTALL_DATA) ./root/www/luci-static/resources/view/vlan-manager.js $(1)/www/luci-static/resources/view/
 endef
 
 define Package/luci-app-vlan-manager/postinst

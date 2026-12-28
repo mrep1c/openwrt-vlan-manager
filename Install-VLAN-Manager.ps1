@@ -4,13 +4,13 @@ param(
     [switch]$VerifyOnly
 )
 $ErrorActionPreference = 'Stop'
-$packageName = 'luci-app-vlan-manager-1.0.0-r1.apk'
-$package = Join-Path $PSScriptRoot $packageName
 $expected = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SHA256SUMS') -Raw).Trim()
-if ($expected -cnotmatch ('^([0-9a-f]{64})  ' + [regex]::Escape($packageName) + '$')) {
+if ($expected -cnotmatch '^([0-9a-f]{64})  (luci-app-vlan-manager-[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+\.apk)$') {
     throw 'Invalid checksum file.'
 }
 $digest = $Matches[1]
+$packageName = $Matches[2]
+$package = Join-Path $PSScriptRoot $packageName
 if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ine $digest) {
     throw 'Package checksum mismatch.'
 }
@@ -44,7 +44,7 @@ lan=$(uci -q get network.lan.device)
 ip -4 addr show dev $lan | grep -F 'inet __IP__/' >/dev/null || { echo 'Use the wired LAN address of the target device'; exit 1; }
 if [ -x /usr/sbin/ap-vlans ]; then echo 'Found another VLAN tool at /usr/sbin/ap-vlans. Finish any active trial and remove the conflicting package first.'; exit 1; fi
 if [ -x /usr/sbin/vlan-manager ]; then echo 'Already installed. Check status before any upgrade.'; /usr/sbin/vlan-manager status; exit 0; fi
-for tool in apk bridge fw4 flock jsonfilter rpcd; do command -v $tool >/dev/null || { echo Missing $tool. Install prerequisites from signed OpenWrt feeds first.; exit 1; }; done
+for tool in apk bridge fw4 flock setsid jsonfilter rpcd; do command -v $tool >/dev/null || { echo Missing $tool. Install prerequisites from signed OpenWrt feeds first.; exit 1; }; done
 cat /tmp/sysinfo/model
 apk --no-network add --allow-untrusted $file
 sleep 2

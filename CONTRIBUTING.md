@@ -15,6 +15,7 @@ echo "ff23a9825aeac8da14a7142e985d598043c0287a463279f24863c580622bf18d  $work/uc
 tar --zstd -xf "$work/uci.tar.zst" -C "$work"
 python3 test.py "$work/uci-2025.12.02~66127cd7"
 node test-ui.js
+python3 tests/bundle.py
 ```
 
 The harness simulates netifd, procd, kernel interfaces, WireGuard, firewall, DHCP, timers and service reloads. The UI tests use a small LuCI adapter. They do not connect to any routers. Before declaring hardware support, test management, rollback, isolation, reboot and real traffic on representative hardware. Submit only synthetic fixtures.
@@ -29,6 +30,32 @@ make package/luci-app-vlan-manager/compile V=s
 ```
 
 For a local unsigned package, use Linux with apk-tools v3, util-linux unshare and unprivileged user namespaces enabled. Run `sh build.sh` from the repository root. Set `APK` to the absolute path of an alternative apk-tools v3 binary if needed. The script packages the runtime file list, checks ownership and verifies extracted files against the inputs. It writes the APK outside the source tree. The published APK uses this local builder. The SDK build path has not been tested in the offline lab.
+
+## Check the built APK and Windows bundle
+
+The Makefile supplies the version, release number, dependencies and runtime file list to the local builder. Run the following checks against the actual local APK. Use a separate output directory. The bundle command writes a ZIP and an external SHA256SUMS file next to the APK. Inside the ZIP the checksum file covers just the APK.
+
+```sh
+python3 tests/bundle.py ../luci-app-vlan-manager-1.0.1-r1.apk
+```
+
+On Windows, extract the ZIP and run `./Install-VLAN-Manager.ps1 -VerifyOnly` from the extracted directory. Compare the ZIP and APK hashes independently against the external file. Verify that a damaged copy fails before any SSH connection.
+
+## Virtual OpenWrt test
+
+An optional Linux lab exercises the built APK, rpcd approval, first AP VLAN with a default gateway, saved and rolled-back stages, router firewall and tagged DHCP. Use an ordinary account with unprivileged user and network namespaces, Linux bridge, veth, nftables and VLAN support. Install iproute2, util-linux, iputils-ping, BusyBox with udhcpc and coreutils. The script uses fresh virtual links. It makes no connection to a physical network.
+
+Place the following official OpenWrt 25.12.7 x86-64 downloads in a separate directory. Verify the [root filesystem](https://downloads.openwrt.org/releases/25.12.7/targets/x86/64/) and the matching signed x86_64 package index before use.
+
+- `openwrt-25.12.7-x86-64-rootfs.tar.gz`
+- `packages.adb` from the feed containing ip-bridge
+- `ip-bridge-6.18.0-r2.apk` matching the index
+
+```sh
+sh tests/openwrt.sh /path/to/lab-inputs ../luci-app-vlan-manager-1.0.1-r1.apk
+```
+
+The test checks the pinned filesystem digest and uses the image's own APK keys for the feed. It hides the host's optional bridge netfilter settings inside the disposable filesystem and runs dnsmasq under procd in debug mode without ujail for single-UID namespaces. A chown warning is possible in that lab. No production settings should be changed to replicate these conditions. Physical DSA forwarding, radios, DNS upstreams, production jailing, real VPN peers and reboot recovery require separate checks.
 
 ## Privacy and reports
 

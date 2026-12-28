@@ -2,9 +2,9 @@
 
 Configure a router or a bridged access point one stage at a time. Preview port changes in LuCI or SSH, test them on the device, then save or roll back that stage. No cloud account, remote controller or QoS package is required.
 
-**First release for OpenWrt 25.12.x (v1.0.0).** Tested with real UCI in an isolated lab and simulated network services. Live hardware testing is still needed. Keep a wired recovery path and an external configuration backup.
+**OpenWrt 25.12.x · source version 1.0.1.** This revision adds stricter checks before saving and fixes recovery after a failed save. Earlier 1.0.0 downloads lack these fixes. Check the version under Releases or build from this checkout. Tests cover simulated devices and an isolated OpenWrt filesystem. Keep a wired recovery path and an external backup. Test on spare hardware before deployment.
 
-[Download v1.0.0](https://github.com/mrep1c/openwrt-vlan-manager/releases/tag/v1.0.0) · [Installation](docs/installation.md) · [Configuration and recovery](docs/operations.md) · [Build and test](CONTRIBUTING.md)
+[Releases](https://github.com/mrep1c/openwrt-vlan-manager/releases) · [Installation](docs/installation.md) · [Configuration and recovery](docs/operations.md) · [Build and test](CONTRIBUTING.md)
 
 ## Choose a stage
 
@@ -34,7 +34,9 @@ An example for a router with one LAN device named `eth0` is shown below. Replace
 vlan-manager plan router profile=guest tagged=eth0 ip=10.55.30.1 dhcp=yes
 ```
 
-You can cancel before applying, use **Stop and roll back** during a trial or run `vlan-manager stop`. Each save completes just one stage. The 15-minute rollback timer runs on the device. The final minute is reserved for rollback.
+You can cancel before applying, use **Stop and roll back** during a trial or run `vlan-manager stop`. Once saving begins, Stop is unavailable. Check status for the result. Each save completes one stage. The 15-minute rollback timer runs on the device. The final minute is reserved for rollback.
+
+For an AP with several trunks, select the live uplink. To move an access port, identify a separate Home management port or confirm independent console access. Review the [existing AP checklist](docs/operations.md#existing-access-points) before starting.
 
 ## What happens to existing connections?
 

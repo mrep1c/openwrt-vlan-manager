@@ -5,7 +5,8 @@ const dir=__dirname+'/root';
 const code=fs.readFileSync(dir+'/www/luci-static/resources/view/vlan-manager.js','utf8');
 const nodes={}, calls=[];
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
-let state='';
+let state='', edits={};
+const uci={changes:async()=>edits}, digest='b'.repeat(64);
 const rpc={declare:({method,params})=>async(...values)=>{
     const a=Object.fromEntries(params.map((k,i)=>[k,values[i]]));
     calls.push({method,...a});
@@ -13,7 +14,7 @@ const rpc={declare:({method,params})=>async(...values)=>{
     if(method==='rollback')state='reverted';
     if(method==='confirm')state='saved';
     return {ok:1,message:method==='status'?'Demo\nPort lan1 up\nPort lan2 down\nReserved spare3 on br-extra\n'+
-        (state?'Trial abc123   '+state+'   test\nTimer 888 seconds':''):'OK'};
+        (state?'Trial abc123   '+state+'   test\nTimer 888 seconds':''):'OK\nReview '+digest};
 }};
 function E(tag,attrs={},children=[]){
     const node={tag,...attrs,children,handlers:{},value:attrs.value||'',style:{},
@@ -22,7 +23,7 @@ function E(tag,attrs={},children=[]){
     if(node.id)nodes[node.id.substring(3)]=node;
     return node;
 }
-const view=Function('view','rpc','poll','E','_',code)({extend:v=>v},rpc,{add(){}},E,x=>x);
+const view=Function('view','rpc','poll','uci','E','_',code)({extend:v=>v},rpc,{add(){}},uci,E,x=>x);
 function edit(id,v){
     if(typeof v==='boolean')nodes[id].checked=v;else nodes[id].value=v;
     nodes[id].handlers.change();
@@ -33,19 +34,34 @@ function latest(method){return calls.filter(c=>c.method===method).pop();}
     view.render(await view.load());
     assert(!nodes['port-spare3']);
     edit('stage','convert');edit('ip','10.0.1.21');edit('peer','10.0.1.1');
+    edits={network:[['set','lan','device','br-lan']]};
+    await click('preview');
+    assert(!latest('plan'));
+    edits={};
     await click('preview');
     assert(nodes.start.disabled);
     await click('cancel');
     assert(!latest('trial'));
     edit('stage','router');edit('net','cctv');edit('ip','10.77.40.1');
-    edit('port-lan1','tag');edit('port-lan2','access');
+    edit('port-lan1','tag');edit('port-lan2','access');edit('protect','lan1');edit('uplink','lan1');
     await click('preview');
     let plan=latest('plan');
     assert.deepStrictEqual([plan.vid,plan.tagged,plan.access,plan.dhcp],['40','lan1','lan2','no']);
+    assert.deepStrictEqual([plan.protect,plan.uplink],['lan1','lan1']);
     edit('approve',true);edit('ip','10.1.1.1');
     assert(nodes.start.disabled);
     await click('preview');edit('approve',true);await click('start');
     assert(nodes.save.disabled);
+    assert.strictEqual(latest('trial').review,digest);
+    state='applying';
+    await click('refresh');
+    assert(nodes.tested.disabled&&nodes.save.disabled);
+    state='saving';
+    await click('refresh');
+    assert(nodes.stop.disabled);
+    state='testing';
+    await click('refresh');
+    assert(!nodes.tested.disabled&&!nodes.tested.checked);
     await click('stop');
     assert.strictEqual(latest('rollback').token,'abc123');
     edit('stage','address');

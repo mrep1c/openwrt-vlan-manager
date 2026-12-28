@@ -66,7 +66,10 @@ interface_state() (
     if [ "$1" = lan ]; then echo up; else echo "up ${device:-none}"; fi
 )
 route_paths() (
-    lan_device=$(get network.lan.device)
+    # Use the live binding. Staged UCI can already name the next device.
+    lan_state=$(ubus -t 3 call network.interface.lan status) || exit 1
+    lan_device=$(printf '%s' "$lan_state" | jsonfilter -e '@.l3_device') || exit 1
+    valid_device "$lan_device" || exit 1
     for family in -4 -6; do
         paths=$(ip "$family" route show table all) || exit 1
         printf '%s\n' "$paths" | awk -v family="$family" -v home="$lan_device" '

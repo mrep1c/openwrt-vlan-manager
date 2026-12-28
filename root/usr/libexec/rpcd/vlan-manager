@@ -5,7 +5,7 @@ umask 077
 export LC_ALL=C
 case "$1" in
 list)
-    echo '{"status":{},"plan":{"stage":"","profile":"","vid":"","tagged":"","access":"","ip":"","peer":"","dhcp":"","ssid":"","band":""},"trial":{"stage":"","profile":"","vid":"","tagged":"","access":"","ip":"","peer":"","dhcp":"","ssid":"","band":"","key":"","approval":""},"confirm":{"token":""},"rollback":{"token":""}}'
+    echo '{"status":{},"plan":{"stage":"","profile":"","vid":"","tagged":"","access":"","ip":"","peer":"","dhcp":"","ssid":"","band":"","uplink":"","protect":""},"trial":{"stage":"","profile":"","vid":"","tagged":"","access":"","ip":"","peer":"","dhcp":"","ssid":"","band":"","uplink":"","protect":"","key":"","approval":"","review":""},"confirm":{"token":""},"rollback":{"token":""}}'
     exit 0 ;;
 call) ;;
 *) exit 1 ;;
@@ -20,7 +20,7 @@ dispatch() {
     plan|trial)
         stage=$(field stage)
         set -- "$stage"
-        for name in profile vid tagged access ip peer dhcp ssid band; do
+        for name in profile vid tagged access ip peer dhcp ssid band uplink protect; do
             value=$(field "$name")
             if [ -n "$value" ]; then set -- "$@" "$name=$value"; fi
         done
@@ -28,9 +28,11 @@ dispatch() {
         word=TRIAL
         if [ "$stage" = convert ]; then word=CONVERT; fi
         [ "$(field approval)" = "$word" ] || { echo "Preview and approve this stage first."; return 1; }
+        review=$(field review)
+        [ "${#review}" = 64 ] || { echo "Preview this stage again."; return 1; }
         key=$(field key)
         case "$key" in *[![:print:]]*) echo "Use printable ASCII."; return 1 ;; esac
-        printf '%s\n' "$key" | "$cmd" _stdin "$@" ;;
+        printf '%s\n' "$key" | VM_REVIEW="$review" "$cmd" _stdin "$@" ;;
     confirm|rollback)
         token=$(field token)
         [ -n "$token" ] || return 1

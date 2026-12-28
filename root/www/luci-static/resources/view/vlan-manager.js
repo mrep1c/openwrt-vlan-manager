@@ -2,14 +2,15 @@
 'require view';
 'require rpc';
 'require poll';
+'require uci';
 
 function api(method, params) {
     return rpc.declare({ object: 'vlan-manager', method: method, params: params, expect: { '': {} } });
 }
-var args = ['stage','profile','vid','tagged','access','ip','peer','dhcp','ssid','band'];
+var args = ['stage','profile','vid','tagged','access','ip','peer','dhcp','ssid','band','uplink','protect'];
 var statusCall = api('status', []);
 var planCall = api('plan', args);
-var trialCall = api('trial', args.concat(['key','approval']));
+var trialCall = api('trial', args.concat(['key','approval','review']));
 var saveCall = api('confirm', ['token']);
 var stopCall = api('rollback', ['token']);
 function field(label, element) {
@@ -34,7 +35,7 @@ function note() { return E('pre', { 'style':'white-space:pre-wrap;overflow-wrap:
 return view.extend({
     load:function() { return statusCall(); },
     render:function(initial) {
-        var busy=false, active=false, token='', ready=false, previewed='', pending=false;
+        var busy=false, active=false, token='', ready=false, previewed='', review='', pending=false, stopping=false;
         var stage=select('vm-stage',[
             ['',_('Select one stage…')], ['convert',_('Convert a fresh router to a wired AP')],
             ['router',_('Main router · add one VLAN')], ['ap',_('AP · add one VLAN')],
@@ -60,7 +61,15 @@ return view.extend({
             field(_('Password'),secret),field(_('Repeat password'),repeat)
         ]);
         var portRows=E('div',{},[E('h4',{},_('Ethernet ports'))]);
-        var trunk=E('div',{},[portRows,E('p',{},_('Tag uplinks and downstream trunks. Access removes Home from the chosen port. Leave ports used by existing services unchanged unless deliberately moving them.'))]);
+        var choices=[];
+        (initial.message||'').split('\n').forEach(function(line){
+            var m=line.match(/^Port ([A-Za-z0-9_-]+) (up|down)$/);
+            if (m) choices.push([m[1],m[1]+' · '+m[2]]);
+        });
+        var uplink=select('vm-uplink',[['',_('Automatic for one AP trunk')]].concat(choices));
+        var protect=select('vm-protect',[['',_('Select a Home port')],['local',_('Independent console access')]].concat(choices));
+        var protectedRow=field(_('Keep management on'),protect);
+        var trunk=E('div',{},[portRows,field(_('Required tagged link'),uplink),protectedRow,E('p',{},_('Tag uplinks and downstream trunks. Access removes Home from the chosen port. Leave ports used by existing services unchanged unless deliberately moving them.'))]);
         var preview=button('vm-preview',_('Preview this stage'),'cbi-button-action',function() {
             reset();
             send(planCall, values(), true);
@@ -76,7 +85,7 @@ return view.extend({
                 detail.textContent=_('Enter the same valid password twice.'); return;
             }
             pending=true;
-            data.push(stage.value==='wifi' ? secret.value : '',stage.value==='convert'?'CONVERT':'TRIAL');
+            data.push(stage.value==='wifi' ? secret.value : '',stage.value==='convert'?'CONVERT':'TRIAL',review);
             reset();
             send(trialCall,data);
         });
@@ -88,7 +97,7 @@ return view.extend({
             if (active) send(stopCall,[token]);
         });
         var controls=E('div',{},[
-            E('p',{},_('Test management access, isolation, WANs, VPN peers and all affected services. For a conversion, reconnect at the new address before saving.')),
+            E('p',{},_('Verify management access, isolation, WANs, VPNs and affected services. Test each Wi-Fi band with a client, including password, DHCP lease and DNS where applicable. For a conversion, reconnect at the new address before saving.')),
             E('p',{},[E('label',{},[tested,' ',_('I verified this stage on the device.')])]),save,' ',stop
         ]);
         var form=E('div',{},[field(_('Stage'),stage),hints,role,vid,ipRow,peerRow,pools,trunk,radio,preview,' ',cancel]);
@@ -97,12 +106,12 @@ return view.extend({
             function list(value) { return ports.filter(function(p){return p.pick.value===value;}).map(function(p){return p.name;}).join(','); }
             return [s,c?'':n,c||n==='home'?'':number.value,(a||r)?list('tag'):'',(a||r)?list('access'):'',
                 w||a?'':address.value,(r&&['guest','iot'].indexOf(n)<0)||s==='address'||c?peer.value:'',
-                r?dhcp.value:'no',w?ssid.value:'',w?band.value:'all'];
+                r?dhcp.value:'no',w?ssid.value:'',w?band.value:'all',(a||r)?uplink.value:'',(a||r)&&list('access')?protect.value:''];
         }
         function reset() {
             approved.checked=false;
             secret.value=repeat.value='';
-            previewed='';
+            previewed=review='';
         }
         function changed(defaults) {
             reset();
@@ -115,7 +124,7 @@ return view.extend({
             Array.prototype.forEach.call(profile.options,function(o){o.disabled=(o.value==='home'&&!w)||(o.value==='mgmt'&&w);});
             if (defaults) {
                 number.value=ids[n];
-                address.value=peer.value='';
+                address.value=peer.value=uplink.value=protect.value='';
                 address.placeholder=c?'AP IPv4':m?'AP management IPv4':'Private IPv4 ending in .1';
                 peer.placeholder=c?'Gateway IPv4':m?'Admin IPv4 on management VLAN':_('Optional single Home IP');
                 ssid.value={guest:'Guest',iot:'IoT',cctv:'CCTV'}[n]||'';
@@ -134,6 +143,7 @@ return view.extend({
             peerLabel.textContent=c?_('Router IP'):m?_('Trusted management PC'):n==='mgmt'?_('Admin IP on Management or Home'):_('Trusted Home host');
             show(hints,!!s); show(role,r||a||w); show(vid,m||r||a||(w&&n!=='home'));
             show(ipRow,r||m||c); show(peerRow,m||c||(r&&n!=='iot'&&n!=='guest'));
+            show(protectedRow,ports.some(function(p){return p.pick.value==='access';}));
             show(pools,r); show(trunk,r||a); show(radio,w); show(keys,w);
             update();
         }
@@ -145,8 +155,9 @@ return view.extend({
             preview.disabled=busy||!stage.value||active;
             cancel.disabled=busy;
             save.disabled=busy||!ready||!tested.checked;
-            stop.disabled=busy||!active;
-            [stage,profile,number,address,peer,dhcp,ssid,band].concat(ports.map(function(p){return p.pick;})).forEach(function(el){el.disabled=busy||active;});
+            tested.disabled=busy||!ready;
+            stop.disabled=busy||!active||stopping;
+            [stage,profile,number,address,peer,dhcp,ssid,band,uplink,protect].concat(ports.map(function(p){return p.pick;})).forEach(function(el){el.disabled=busy||active;});
         }
         function paint(result) {
             var raw=result.message||_('Status unavailable.');
@@ -158,6 +169,8 @@ return view.extend({
             active=!!m&&!/^(saved|reverted|aborted)$/.test(m[2]);
             var time=raw.match(/^Timer (\d+)/m);
             ready=active&&m[2]==='testing'&&time&&+time[1]>60&&raw.indexOf('Guard inactive')<0;
+            if (!ready) tested.checked=false;
+            stopping=active&&(m[2]==='saving'||m[2]==='restoring');
             if (active) { pending=false; reset(); }
             if (was&&!active) {
                 stage.value=''; tested.checked=false; changed(true);
@@ -167,7 +180,7 @@ return view.extend({
         }
         function refresh() {
             return statusCall().then(paint).catch(function() {
-                ready=false;
+                ready=false; tested.checked=false;
                 header.textContent=_('Connection interrupted. Reconnect at the address in the preview. The rollback timer runs on the device.');
                 update();
             });
@@ -176,9 +189,22 @@ return view.extend({
             if (busy) return;
             busy=true; update();
             detail.textContent=_('Checking device…');
-            fn.apply(null,data).then(function(res) {
+            var check=(isPlan||fn===trialCall)?uci.changes():Promise.resolve({});
+            check.then(function(changes) {
+                if (Object.keys(changes).some(function(k){
+                    return ['network','firewall','wireless','dhcp'].indexOf(k)>=0&&changes[k].length;
+                })) {
+                    reset();
+                    return {ok:0,message:_('Resolve pending LuCI edits before starting a trial.')};
+                }
+                return fn.apply(null,data);
+            }).then(function(res) {
                 detail.textContent=res.message||_('Check status.');
-                if (isPlan&&res.ok===1) previewed=JSON.stringify(data);
+                if (isPlan&&res.ok===1) {
+                    var id=(res.message||'').match(/^Review ([0-9a-f]{64})$/m);
+                    if (id) {review=id[1]; previewed=JSON.stringify(data);}
+                    else detail.textContent=_('Missing preview identifier. Check the installed version.');
+                }
                 if (fn===trialCall&&!res.ok) pending=false;
             }).catch(function() {
                 detail.textContent=_('No reply. Check device status before retrying. For conversion, reconnect at the new IP.');
@@ -193,7 +219,7 @@ return view.extend({
             portRows.appendChild(field(m[1]+' · '+m[2],pick));
         });
         [stage,profile].forEach(function(el){el.addEventListener('change',function(){changed(true);});});
-        [number,address,peer,ssid,dhcp,band].forEach(function(el){
+        [number,address,peer,ssid,dhcp,band,uplink,protect].forEach(function(el){
             el.addEventListener('change',function(){changed(false);});
             el.addEventListener('input',function(){changed(false);});
         });

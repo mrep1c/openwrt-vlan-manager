@@ -1,0 +1,34 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y busybox-static zstd
+      - name: Check scripts, release filenames and LuCI
+        run: |
+          for script in root/usr/sbin/vlan-manager root/usr/libexec/rpcd/vlan-manager root/usr/share/vlan-manager/connections.sh; do
+            busybox ash -n "$script"
+          done
+          sh -n build.sh
+          sh -n tests/openwrt.sh
+          python3 tests/bundle.py
+          node test-ui.js
+      - name: Run unprivileged fault tests with real UCI
+        run: |
+          work=$(mktemp -d)
+          archive='uci-2025.12.02~66127cd7.tar.zst'
+          curl --retry 3 -fsSL "https://sources.openwrt.org/$archive" -o "$work/uci.tar.zst"
+          echo "ff23a9825aeac8da14a7142e985d598043c0287a463279f24863c580622bf18d  $work/uci.tar.zst" | sha256sum -c -
+          tar --zstd -xf "$work/uci.tar.zst" -C "$work"
+          python3 -u test.py "$work/uci-2025.12.02~66127cd7"
